@@ -1,0 +1,135 @@
+//! Live refresh: watches the folders that are on screen with inotify (via `notify`) and reports
+//! which of them changed, so listings update without pressing F5.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use notify::{EventKind, RecursiveMode, Watcher};
+
+pub struct FsWatch {
+    watcher: notify::RecommendedWatcher,
+    /// Path -> recursive. Search uses a recursive watch so nested edits refresh results.
+    watched: HashMap<PathBuf, bool>,
+    dirty: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl FsWatch {
+    pub fn new() -> Option<Self> {
+        let dirty: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        let sink = dirty.clone();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            // Merely reading or opening a file is not a change.
+            if matches!(ev.kind, EventKind::Access(_)) {
+                return;
+            }
+            if let Ok(mut d) = sink.lock() {
+                for p in ev.paths {
+                    if let Some(parent) = p.parent() {
+                        d.insert(parent.to_path_buf());
+                    }
+                    d.insert(p);
+                }
+            }
+        })
+        .ok()?;
+        Some(Self { watcher, watched: HashMap::new(), dirty })
+    }
+
+    /// Makes the watched set exactly `want` (non-recursive).
+    pub fn set_paths(&mut self, want: HashSet<PathBuf>) {
+        self.set_watches(want.into_iter().map(|p| (p, false)).collect());
+    }
+
+    /// Watches each path, optionally including subfolders.
+    pub fn set_watches(&mut self, want: HashMap<PathBuf, bool>) {
+        let stale: Vec<PathBuf> = self.watched.keys().filter(|p| !want.contains_key(*p)).cloned().collect();
+        for p in stale {
+            let _ = self.watcher.unwatch(&p);
+            self.watched.remove(&p);
+        }
+        for (p, recursive) in want {
+            let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            match self.watched.get(&p).copied() {
+                Some(was) if was == recursive => {}
+                Some(_) => {
+                    let _ = self.watcher.unwatch(&p);
+                    if self.watcher.watch(&p, mode).is_ok() {
+                        self.watched.insert(p, recursive);
+                    } else {
+                        self.watched.remove(&p);
+                    }
+                }
+                None => {
+                    if self.watcher.watch(&p, mode).is_ok() {
+                        self.watched.insert(p, recursive);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn take_dirty(&self) -> HashSet<PathBuf> {
+        self.dirty.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashSet, fs, time::Duration};
+
+    #[test]
+    fn reports_changes_in_watched_folders_only() {
+        let d = std::env::temp_dir().join(format!("kfiles-watch-{}", std::process::id()));
+        let other = d.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let mut w = FsWatch::new().expect("inotify available");
+        w.set_paths([d.clone()].into_iter().collect());
+        std::thread::sleep(Duration::from_millis(100));
+        fs::write(d.join("new.txt"), "x").unwrap();
+        let mut seen = HashSet::new();
+        for _ in 0..40 {
+            seen.extend(w.take_dirty());
+            if seen.contains(&d) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(seen.contains(&d), "creating a file must mark its folder dirty: {seen:?}");
+        // Unwatched folder: no events
+        w.set_paths([d.clone()].into_iter().collect());
+        w.take_dirty();
+        fs::write(other.join("quiet.txt"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!w.take_dirty().contains(&other));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recursive_watch_sees_nested_edits() {
+        let d = std::env::temp_dir().join(format!("kfiles-watch-rec-{}", std::process::id()));
+        let nested = d.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let mut w = FsWatch::new().expect("inotify available");
+        w.set_watches([(d.clone(), true)].into_iter().collect());
+        std::thread::sleep(Duration::from_millis(100));
+        fs::write(nested.join("hit.txt"), "x").unwrap();
+        let mut seen = HashSet::new();
+        for _ in 0..40 {
+            seen.extend(w.take_dirty());
+            if seen.contains(&nested) || seen.contains(&nested.join("hit.txt")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            seen.contains(&nested) || seen.contains(&nested.join("hit.txt")),
+            "nested edits must mark a recursive watch dirty: {seen:?}"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+}

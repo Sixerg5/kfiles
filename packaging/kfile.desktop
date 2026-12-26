@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=kfile
+GenericName=File Manager
+Comment=Alpha file manager built with Rust and GPUI
+Exec=kfile %U
+StartupNotify=true
+Icon=kfile
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
+StartupWMClass=kfile

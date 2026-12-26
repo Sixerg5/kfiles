@@ -1,0 +1,31 @@
+[package]
+name = "kfile"
+version = "0.1.0-alpha"
+edition = "2024"
+description = "kfile, a GPU-rendered file manager for Linux, built with Rust and GPUI"
+license = "MIT"
+
+[dependencies]
+# GPUI now lives in its own repo. Pinned: its API still changes between revisions.
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["wayland", "x11"] }
+
+anyhow = "1"
+trash = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+xattr = "1"                 # freedesktop tags (user.xdg.tags), same as Dolphin/Baloo
+freedesktop-icons = "0.4"   # system icon theme lookup (Breeze etc.)
+mime_guess = "2"
+md5 = "0.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+png = "0.18"
+notify = "6"                # inotify-based live refresh                 # freedesktop thumbnail cache keys
+rustix = { version = "1", features = ["fs"] }   # statvfs for drive usage
+wl-clipboard-rs = "0.9"     # file copy/paste with Dolphin and other Wayland apps
+zbus = "5.19"               # FileManager1, single-instance, KDE/GNOME desktop requests
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

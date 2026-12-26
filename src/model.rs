@@ -1,0 +1,1645 @@
+//! Data model: panes, tabs, menus, dialogs, drag payload and persisted settings.
+
+use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
+
+use gpui::{
+    Context, IntoElement, Pixels, Point, Render, SharedString, UniformListScrollHandle, Window, div, prelude::*, px,
+    rgb,
+};
+
+use crate::fsops::{self, AppInfo, Entry, OpProgress, Props, SortKey};
+use crate::theme::{Theme, ThemeMode};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Details,
+    Grid,
+    Columns,
+    List,
+    Cards,
+    Adaptive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Startup {
+    Home,
+    Personal,
+    Last,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Density {
+    Compact,
+    Comfortable,
+    Spacious,
+}
+
+impl Density {
+    pub fn row_extra(self) -> f32 {
+        match self {
+            Density::Compact => 6.0,
+            Density::Comfortable => 10.0,
+            Density::Spacious => 16.0,
+        }
+    }
+
+    pub fn min_row(self) -> f32 {
+        match self {
+            Density::Compact => 24.0,
+            Density::Comfortable => 28.0,
+            Density::Spacious => 36.0,
+        }
+    }
+
+    /// Left and right inset of a listing pane.
+    pub fn tile_inset(self) -> f32 {
+        match self {
+            Density::Compact => 8.0,
+            Density::Comfortable => 12.0,
+            Density::Spacious => 16.0,
+        }
+    }
+
+    /// Gap between neighbouring tiles, and between rows.
+    pub fn tile_gap(self) -> f32 {
+        match self {
+            Density::Compact => 6.0,
+            Density::Comfortable => 8.0,
+            Density::Spacious => 12.0,
+        }
+    }
+
+    /// Inner padding of a grid or card tile.
+    pub fn tile_pad(self) -> f32 {
+        match self {
+            Density::Compact => 6.0,
+            Density::Comfortable => 10.0,
+            Density::Spacious => 14.0,
+        }
+    }
+
+    /// Space between a grid icon and its label.
+    pub fn grid_icon_gap(self) -> f32 {
+        match self {
+            Density::Compact => 4.0,
+            Density::Comfortable => 6.0,
+            Density::Spacious => 8.0,
+        }
+    }
+
+    /// Two-line name block under a grid icon.
+    pub fn grid_label_h(self) -> f32 {
+        match self {
+            Density::Compact => 28.0,
+            Density::Comfortable => 32.0,
+            Density::Spacious => 36.0,
+        }
+    }
+}
+
+/// Overlay scrollbar reserve so the last column is not clipped.
+pub const LISTING_SCROLLBAR: f32 = 12.0;
+
+/// Icon-grid cell size. `sizes` adds a line under the name for the file size.
+pub fn grid_dims_for(icon: u32, density: Density, sizes: bool) -> (f32, f32) {
+    let i = icon as f32;
+    let pad = density.tile_pad();
+    let w = (i + pad * 2.0 + 36.0).max(108.0);
+    let size_h = if sizes { 16.0 } else { 0.0 };
+    let h = pad + i + density.grid_icon_gap() + density.grid_label_h() + size_h + pad + density.tile_gap();
+    (w, h)
+}
+
+pub fn list_dims(icon: u32, density: Density) -> (f32, f32) {
+    let i = icon as f32;
+    (220.0, (i + density.row_extra() + 4.0).max(density.min_row() + 4.0))
+}
+
+pub fn cards_dims(icon: u32, density: Density) -> (f32, f32) {
+    let i = icon.max(48) as f32;
+    let pad = density.tile_pad();
+    let w = (i + pad * 2.0 + 72.0).max(176.0);
+    let h = pad + i + density.grid_icon_gap() + 18.0 + 16.0 + pad + density.tile_gap();
+    (w, h)
+}
+
+pub fn tile_cols(avail: f32, cell_w: f32, density: Density) -> usize {
+    let inset = density.tile_inset();
+    let gap = density.tile_gap();
+    let inner = (avail - inset * 2.0 - LISTING_SCROLLBAR).max(cell_w);
+    (((inner + gap) / (cell_w + gap)).floor() as usize).max(1)
+}
+
+/// How the compositor treats the pixels behind the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Backdrop {
+    /// See-through, no blur.
+    Clear,
+    /// See-through, with the desktop behind the window blurred (KWin and other compositors that support it).
+    Blurred,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AnimSpeed {
+    Slow,
+    Normal,
+    Fast,
+}
+
+impl AnimSpeed {
+    /// Scales a base duration. Slow stretches it, Fast shortens it.
+    pub fn scale(self, ms: u64) -> u64 {
+        let scaled = match self {
+            AnimSpeed::Slow => ms * 8 / 5,
+            AnimSpeed::Normal => ms,
+            AnimSpeed::Fast => ms * 3 / 5,
+        };
+        scaled.max(40)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimSpeed::Slow => "Slow",
+            AnimSpeed::Normal => "Normal",
+            AnimSpeed::Fast => "Fast",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            AnimSpeed::Slow => AnimSpeed::Normal,
+            AnimSpeed::Normal => AnimSpeed::Fast,
+            AnimSpeed::Fast => AnimSpeed::Slow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GroupBy {
+    None,
+    Name,
+    Modified,
+    Kind,
+    Size,
+}
+
+impl GroupBy {
+    pub fn label(self) -> &'static str {
+        match self {
+            GroupBy::None => "None",
+            GroupBy::Name => "Name",
+            GroupBy::Modified => "Date modified",
+            GroupBy::Kind => "Type",
+            GroupBy::Size => "Size",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            GroupBy::None => GroupBy::Name,
+            GroupBy::Name => GroupBy::Modified,
+            GroupBy::Modified => GroupBy::Kind,
+            GroupBy::Kind => GroupBy::Size,
+            GroupBy::Size => GroupBy::None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            GroupBy::None => "none",
+            GroupBy::Name => "name",
+            GroupBy::Modified => "modified",
+            GroupBy::Kind => "kind",
+            GroupBy::Size => "size",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "name" => GroupBy::Name,
+            "modified" => GroupBy::Modified,
+            "kind" => GroupBy::Kind,
+            "size" => GroupBy::Size,
+            _ => GroupBy::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ViewOpts {
+    pub show_hidden: bool,
+    pub sort_key: SortKey,
+    pub sort_asc: bool,
+    pub folders_first: bool,
+    pub hidden_last: bool,
+    pub show_tags: bool,
+    pub group_by: GroupBy,
+}
+
+#[derive(Clone)]
+pub enum VisualRow {
+    Header(SharedString),
+    Items(Vec<usize>),
+}
+
+#[derive(Clone, Copy)]
+pub struct FolderView {
+    pub view: ViewMode,
+    pub sort_key: SortKey,
+    pub sort_asc: bool,
+    pub group_by: GroupBy,
+}
+
+pub struct SearchInfo {
+    pub label: SharedString,
+    pub running: bool,
+    pub kind: fsops::SearchKind,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct NavLoc {
+    pub path: PathBuf,
+    /// Folder inside `path` when browsing an archive. `None` means a normal filesystem location.
+    pub inner: Option<PathBuf>,
+}
+
+impl NavLoc {
+    pub fn fs(path: PathBuf) -> Self {
+        Self { path, inner: None }
+    }
+}
+
+pub struct Pane {
+    pub path: PathBuf,
+    /// When set, `path` is an archive and this is the folder being shown inside it.
+    pub archive_inner: Option<PathBuf>,
+    pub back: Vec<NavLoc>,
+    pub forward: Vec<NavLoc>,
+    /// The full, sorted folder listing.
+    pub all: Vec<Entry>,
+    /// What is shown: `all` narrowed by `filter`, or search results.
+    pub entries: Vec<Entry>,
+    pub filter: String,
+    pub selected: BTreeSet<usize>,
+    pub anchor: Option<usize>,
+    pub cursor: Option<usize>,
+    pub scroll: UniformListScrollHandle,
+    pub error: Option<SharedString>,
+    pub search: Option<SearchInfo>,
+    /// Visual rows for the current layout, including group headers.
+    pub visual: Vec<VisualRow>,
+    /// Columns used to build `visual`, so keyboard jumps scroll to the right row.
+    pub list_cols: usize,
+}
+
+impl Pane {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            archive_inner: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            all: Vec::new(),
+            entries: Vec::new(),
+            filter: String::new(),
+            selected: BTreeSet::new(),
+            anchor: None,
+            cursor: None,
+            scroll: UniformListScrollHandle::new(),
+            error: None,
+            search: None,
+            visual: Vec::new(),
+            list_cols: 1,
+        }
+    }
+
+    pub fn in_trash(&self) -> bool {
+        self.path.starts_with(fsops::trash_files_dir())
+    }
+
+    pub fn in_archive(&self) -> bool {
+        self.archive_inner.is_some()
+    }
+
+    pub fn loc(&self) -> NavLoc {
+        NavLoc { path: self.path.clone(), inner: self.archive_inner.clone() }
+    }
+
+    pub fn display_path(&self) -> PathBuf {
+        match &self.archive_inner {
+            Some(inner) if !inner.as_os_str().is_empty() => self.path.join(inner),
+            _ => self.path.clone(),
+        }
+    }
+
+    pub fn reload(&mut self, o: &ViewOpts) {
+        // Search results are not a folder listing. Refresh, paste, trash, and the
+        // watcher all reload panes, and clearing search here dropped the user out
+        // of an in-progress search. Callers that leave search clear it first.
+        if self.search.is_some() {
+            return;
+        }
+        let keep = self.selected_paths();
+        let cursor = self.cursor.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
+        if fsops::is_home_page(&self.path) {
+            self.all.clear();
+            self.entries.clear();
+            self.selected.clear();
+            self.error = None;
+            return;
+        }
+        if let Some(inner) = self.archive_inner.clone() {
+            match fsops::list_archive(&self.path, &inner, o.show_hidden) {
+                Ok(mut entries) => {
+                    fsops::sort(&mut entries, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
+                    self.all = entries;
+                    self.error = None;
+                }
+                Err(err) => {
+                    self.all.clear();
+                    self.error = Some(format!("Can't open this archive: {err}").into());
+                }
+            }
+            self.rebuild(o);
+            self.select_paths(&keep);
+            self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
+            return;
+        }
+        match fsops::read_dir(&self.path, o.show_hidden, o.show_tags) {
+            Ok(mut entries) => {
+                fsops::sort(&mut entries, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
+                self.all = entries;
+                self.error = None;
+            }
+            Err(err) => {
+                self.all.clear();
+                self.error = Some(format!("Can't open this folder: {err}").into());
+            }
+        }
+        self.rebuild(o);
+        self.select_paths(&keep);
+        self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
+    }
+
+    pub fn resort(&mut self, o: &ViewOpts) {
+        let keep = self.selected_paths();
+        fsops::sort(&mut self.all, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
+        if self.search.is_some() {
+            fsops::sort(&mut self.entries, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
+            self.rebuild_visual(o.group_by, self.list_cols.max(1));
+        } else {
+            self.rebuild(o);
+        }
+        self.select_paths(&keep);
+    }
+
+    /// Recomputes `entries` from `all` and the quick filter (not used while showing search results).
+    pub fn rebuild(&mut self, o: &ViewOpts) {
+        let q = self.filter.to_lowercase();
+        self.entries = if q.is_empty() {
+            self.all.clone()
+        } else {
+            self.all.iter().filter(|e| e.lname.contains(&q)).cloned().collect()
+        };
+        self.selected.retain(|i| *i < self.entries.len());
+        if self.cursor.is_some_and(|i| i >= self.entries.len()) {
+            self.cursor = None;
+        }
+        self.rebuild_visual(o.group_by, self.list_cols.max(1));
+    }
+
+    pub fn rebuild_visual(&mut self, group_by: GroupBy, cols: usize) {
+        let cols = cols.max(1);
+        self.list_cols = cols;
+        self.visual.clear();
+        if self.entries.is_empty() {
+            return;
+        }
+        if group_by == GroupBy::None {
+            for chunk in self.entries.iter().enumerate().collect::<Vec<_>>().chunks(cols) {
+                self.visual.push(VisualRow::Items(chunk.iter().map(|(i, _)| *i).collect()));
+            }
+            return;
+        }
+        let mut current = String::new();
+        let mut bucket: Vec<usize> = Vec::new();
+        let flush = |visual: &mut Vec<VisualRow>, bucket: &mut Vec<usize>| {
+            for chunk in bucket.chunks(cols) {
+                visual.push(VisualRow::Items(chunk.to_vec()));
+            }
+            bucket.clear();
+        };
+        for (i, e) in self.entries.iter().enumerate() {
+            let label = fsops::group_label(e, group_by);
+            if label != current {
+                flush(&mut self.visual, &mut bucket);
+                current = label.clone();
+                self.visual.push(VisualRow::Header(label.into()));
+            }
+            bucket.push(i);
+        }
+        flush(&mut self.visual, &mut bucket);
+    }
+
+    pub fn visual_row_of(&self, entry_ix: usize) -> usize {
+        self.visual
+            .iter()
+            .position(|r| matches!(r, VisualRow::Items(ixs) if ixs.contains(&entry_ix)))
+            .unwrap_or(0)
+    }
+
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected.iter().filter_map(|i| self.entries.get(*i)).map(|e| e.path.clone()).collect()
+    }
+
+    pub fn selected_entries(&self) -> Vec<&Entry> {
+        self.selected.iter().filter_map(|i| self.entries.get(*i)).collect()
+    }
+
+    pub fn select_paths(&mut self, paths: &[PathBuf]) {
+        self.selected = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| paths.contains(&e.path))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(first) = self.selected.iter().next().copied() {
+            self.anchor = Some(first);
+            self.cursor = Some(first);
+            self.scroll.scroll_to_item(self.visual_row_of(first), gpui::ScrollStrategy::Nearest);
+        }
+    }
+
+    pub fn select_only(&mut self, ix: usize) {
+        self.selected.clear();
+        self.selected.insert(ix);
+        self.anchor = Some(ix);
+        self.cursor = Some(ix);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+}
+
+#[derive(Clone)]
+pub struct RubberBand {
+    pub pane: usize,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub additive: bool,
+    pub dragged: bool,
+    pub base: BTreeSet<usize>,
+}
+
+pub struct Tab {
+    pub panes: Vec<Pane>,
+    pub active_pane: usize,
+}
+
+impl Tab {
+    pub fn new(path: PathBuf) -> Self {
+        Self { panes: vec![Pane::new(path)], active_pane: 0 }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Editing, menus, dialogs
+// ----------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub enum Edit {
+    Rename { path: PathBuf },
+    Address,
+    Palette,
+    BulkPattern,
+}
+
+#[derive(Clone)]
+pub enum MenuAction {
+    Open,
+    OpenNewTab,
+    OpenNewWindow,
+    OpenInSplit(PathBuf),
+    OpenPath(PathBuf),
+    OpenPathNewTab(PathBuf),
+    OpenWith(Arc<AppInfo>),
+    OpenTerminal,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Trash,
+    DeletePermanent,
+    NewFolder,
+    NewFile,
+    NewText,
+    Properties,
+    CopyPath,
+    CopyUri,
+    Duplicate,
+    PasteInto(PathBuf),
+    ExtractTo,
+    OpenContaining,
+    RunFile,
+    RunInTerminal,
+    MountIso,
+    MakeExecutable,
+    OpenLinkTarget,
+    CalcSize,
+    InvertSelection,
+    ShareBluetooth,
+    ShareEmail,
+    SetDefaultApp,
+    Pin(PathBuf),
+    Unpin(PathBuf),
+    CompressAs(&'static str),
+    Extract,
+    OpenRemote(String),
+    UnpinRemote(String),
+    Tag(&'static str),
+    Restore,
+    EmptyTrash,
+    SortBy(SortKey),
+    SortAsc(bool),
+    ToggleFoldersFirst,
+    ToggleHiddenLast,
+    SetView(ViewMode),
+    CopyToOther,
+    MoveToOther,
+    TogglePreview,
+    ToggleDual,
+    ToggleFoldersPanel,
+    ToggleHidden,
+    Refresh,
+    Undo,
+    SelectAll,
+    Settings,
+    GoBack,
+    GoForward,
+    GoUp,
+    NewTab,
+    CloseTab,
+    ReopenTab,
+    SmartExtract,
+    GroupBy(GroupBy),
+    BulkRename,
+    SearchContents,
+    HomePage,
+    RotateLeft,
+    RotateRight,
+    SetWallpaper,
+    PlayWith(&'static str),
+    ExtractAudio,
+    CopyHash(&'static str),
+    CopyName,
+    OpenEditor,
+    SendDevice,
+    HexDump,
+    CompareFiles,
+    OpenTerminalHere,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    StatusCenter,
+    MountDevice(String),
+    UnmountDevice(String),
+    EjectDevice(String),
+    DropMove,
+    DropCopy,
+    DropLink,
+    Noop,
+}
+
+#[derive(Clone)]
+pub struct MenuItem {
+    pub label: SharedString,
+    /// `None` renders a separator (unless `sub` is non-empty).
+    pub action: Option<MenuAction>,
+    pub enabled: bool,
+    pub checked: bool,
+    pub color: Option<u32>,
+    pub shortcut: Option<&'static str>,
+    pub icon: Option<String>,
+    pub sub: Vec<MenuItem>,
+}
+
+impl MenuItem {
+    pub fn new(label: impl Into<SharedString>, action: MenuAction) -> Self {
+        Self {
+            label: label.into(),
+            action: Some(action),
+            enabled: true,
+            checked: false,
+            color: None,
+            shortcut: None,
+            icon: None,
+            sub: Vec::new(),
+        }
+    }
+    pub fn submenu(label: impl Into<SharedString>, sub: Vec<MenuItem>) -> Self {
+        let mut m = Self::new(label, MenuAction::Noop);
+        m.sub = sub;
+        m
+    }
+    pub fn sep() -> Self {
+        let mut m = Self::new("", MenuAction::Noop);
+        m.action = None;
+        m.enabled = false;
+        m
+    }
+    pub fn enabled(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    pub fn checked(mut self, on: bool) -> Self {
+        self.checked = on;
+        self
+    }
+    pub fn color(mut self, c: u32) -> Self {
+        self.color = Some(c);
+        self
+    }
+    pub fn shortcut(mut self, s: &'static str) -> Self {
+        self.shortcut = Some(s);
+        self
+    }
+    pub fn icon(mut self, i: impl Into<String>) -> Self {
+        self.icon = Some(i.into());
+        self
+    }
+    pub fn is_sep(&self) -> bool {
+        self.action.is_none()
+    }
+    pub fn has_sub(&self) -> bool {
+        !self.sub.is_empty()
+    }
+}
+
+pub struct Menu {
+    pub pos: Point<Pixels>,
+    pub items: Vec<MenuItem>,
+    /// Keyboard/hover highlight in the top-level list.
+    pub focus: Option<usize>,
+    /// Which top-level row currently shows its submenu.
+    pub open_sub: Option<usize>,
+    /// Highlight inside the open submenu (keyboard).
+    pub sub_focus: Option<usize>,
+}
+
+pub enum Dialog {
+    Properties {
+        paths: Vec<PathBuf>,
+        props: Props,
+        total: Option<(u64, u64)>,
+        tab: u8,
+        md5: Option<String>,
+        sha1: Option<String>,
+        sha256: Option<String>,
+        sha512: Option<String>,
+        hash_busy: Vec<String>,
+        media: Option<Vec<(String, String)>>,
+        verify: String,
+        pick_app: bool,
+    },
+    BulkRename { paths: Vec<PathBuf>, pattern: String },
+    ConfirmDelete(Vec<PathBuf>),
+    ConfirmTrash(Vec<PathBuf>),
+    ConfirmClose,
+    Conflict { items: Vec<PathBuf>, dest: PathBuf, cut: bool, names: Vec<String> },
+    PickFolder {
+        title: String,
+        dest: PathBuf,
+        folders: Vec<(String, PathBuf)>,
+        items: Vec<PathBuf>,
+    },
+    PickDefaultApp {
+        path: PathBuf,
+        apps: Vec<AppInfo>,
+    },
+    Settings,
+    Info { title: String, rows: Vec<(String, String)>, body: String },
+}
+
+#[derive(Clone, Copy)]
+pub enum NewKind {
+    Folder,
+    File,
+    Text,
+}
+
+pub enum OpState {
+    Running,
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+pub struct Operation {
+    pub id: u64,
+    pub title: SharedString,
+    pub progress: Option<Arc<OpProgress>>,
+    pub state: OpState,
+}
+
+pub struct PaletteCommand {
+    pub label: SharedString,
+    pub shortcut: &'static str,
+    pub action: MenuAction,
+}
+
+pub struct PendingDrop {
+    pub paths: Vec<PathBuf>,
+    pub dest: PathBuf,
+}
+
+pub struct PreviewData {
+    pub title: SharedString,
+    pub rows: Vec<(SharedString, SharedString)>,
+    pub text: Option<String>,
+    pub image: Option<PathBuf>,
+    pub icon: Option<Arc<std::path::Path>>,
+    pub is_dir: bool,
+}
+
+// ----------------------------------------------------------------------------------------------
+// Drag and drop payload (also renders the drag chip)
+// ----------------------------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct DragFiles {
+    pub paths: Arc<Vec<PathBuf>>,
+    pub label: SharedString,
+    pub pos: Point<Pixels>,
+    pub theme: Theme,
+}
+
+impl Render for DragFiles {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().pl(self.pos.x + px(12.)).pt(self.pos.y + px(12.)).child(
+            div()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(self.theme.accent))
+                .text_color(rgb(0x101010))
+                .text_sm()
+                .shadow_md()
+                .child(self.label.clone()),
+        )
+    }
+}
+
+/// A tab being dragged, possibly out of the window to become its own window.
+#[derive(Clone)]
+pub struct TabDrag {
+    pub ix: usize,
+    pub title: SharedString,
+    pub theme: Theme,
+}
+
+impl Render for TabDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(self.theme.surface))
+            .border_1()
+            .border_color(rgb(self.theme.border))
+            .text_color(rgb(self.theme.text))
+            .text_sm()
+            .shadow_md()
+            .child(self.title.clone())
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Settings
+// ----------------------------------------------------------------------------------------------
+
+pub struct Config {
+    pub view: ViewMode,
+    pub show_hidden: bool,
+    pub preview: bool,
+    pub sort_key: SortKey,
+    pub sort_asc: bool,
+    pub folders_first: bool,
+    pub hidden_last: bool,
+    pub pins: Vec<PathBuf>,
+    pub single_click: bool,
+    pub thumbnails: bool,
+    pub grid_icon: u32,
+    pub list_icon: u32,
+    pub confirm_delete: bool,
+    pub confirm_trash: bool,
+    pub startup: Startup,
+    pub last_path: Option<PathBuf>,
+    pub status_bar: bool,
+    pub theme: ThemeMode,
+    pub folders_panel: bool,
+    /// Colour tags in the sidebar, on the Home page, in menus and on file rows. Off by default.
+    pub tags: bool,
+    pub animations: bool,
+    pub anim_speed: AnimSpeed,
+    pub transparency: bool,
+    pub backdrop: Backdrop,
+    /// Opacity of the window chrome (tabs, toolbar, sidebar), 40–100.
+    pub opacity: u32,
+    /// Opacity of the file listing, 50–100.
+    pub content_opacity: u32,
+    /// Opacity of menus, dialogs and the command palette, 60–100.
+    pub menu_opacity: u32,
+    /// Show calculated folder sizes in the Size column. Off by default; walking trees is slow.
+    pub folder_sizes: bool,
+    pub group_by: GroupBy,
+    /// When true, every folder uses the same layout. When false, each folder remembers its own.
+    pub sync_views: bool,
+    pub folder_views: std::collections::HashMap<PathBuf, FolderView>,
+    pub show_extensions: bool,
+    pub relative_dates: bool,
+    pub density: Density,
+    pub browse_archives: bool,
+    pub checkboxes: bool,
+    pub git_status: bool,
+    pub show_recent: bool,
+    pub show_quick: bool,
+    pub menu_open_with: bool,
+    pub menu_media: bool,
+    pub menu_image: bool,
+    pub menu_checksums: bool,
+    pub menu_copy_name: bool,
+    pub menu_copy_path: bool,
+    pub menu_terminal: bool,
+    pub menu_editor: bool,
+    pub menu_share: bool,
+    pub menu_compress: bool,
+    pub menu_delete: bool,
+    pub menu_hex: bool,
+    /// Reopen the previous tabs and split on the next launch. Off by default.
+    pub restore_session: bool,
+    /// Sidebar Network section and saved shares. Off by default.
+    pub show_network: bool,
+    /// Register Files as the desktop default for folders. Off by default.
+    pub default_file_manager: bool,
+    pub menu_duplicate: bool,
+    pub menu_run: bool,
+    pub menu_mount: bool,
+    pub menu_exec: bool,
+    pub menu_copy_uri: bool,
+    pub menu_calc_size: bool,
+    pub folder_previews: bool,
+    pub folder_counts: bool,
+    pub dblclick_up: bool,
+    pub confirm_close_tabs: bool,
+    pub remember_window: bool,
+    pub show_places: bool,
+    pub show_devices: bool,
+    pub show_trash: bool,
+    pub search_everywhere_default: bool,
+    /// New, Cut, Copy, Sort and View under the address bar. On by default.
+    pub show_command_bar: bool,
+    /// Hide the tab strip while only one tab is open. Off by default.
+    pub hide_single_tab: bool,
+    /// Breadcrumbs in the address bar. Off shows the full path as one line.
+    pub address_breadcrumbs: bool,
+    /// Sidebar width in pixels.
+    pub sidebar_width: u32,
+    /// Folder and file counts in the status bar.
+    pub status_counts: bool,
+    /// Selection name and size in the status bar.
+    pub status_selection: bool,
+    /// Free space in the status bar.
+    pub status_free: bool,
+    /// File size under each name in the icon grid. Off by default.
+    pub grid_sizes: bool,
+    /// Interface body text size in pixels, separate from icon size.
+    pub ui_text: u32,
+    /// Ask Replace, Keep both or Skip when a copy would overwrite. On by default.
+    pub confirm_replace: bool,
+    /// Middle-click a folder to open it in a new tab. On by default.
+    pub middle_click_tab: bool,
+    pub preferred_terminal: String,
+    pub preferred_editor: String,
+    pub win_x: Option<i32>,
+    pub win_y: Option<i32>,
+    pub win_w: Option<u32>,
+    pub win_h: Option<u32>,
+    pub network_places: Vec<String>,
+    pub session: Vec<SessionTab>,
+    pub session_active: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTab {
+    pub active_pane: usize,
+    pub panes: Vec<PathBuf>,
+}
+
+pub const OPACITY_MIN: u32 = 40;
+pub const CONTENT_OPACITY_MIN: u32 = 50;
+pub const MENU_OPACITY_MIN: u32 = 60;
+pub const OPACITY_MAX: u32 = 100;
+pub const OPACITY_STEP: u32 = 5;
+pub const SIDEBAR_W_MIN: u32 = 168;
+pub const SIDEBAR_W_MAX: u32 = 360;
+pub const SIDEBAR_W_STEP: u32 = 16;
+pub const SIDEBAR_W_DEFAULT: u32 = 232;
+pub const UI_TEXT_MIN: u32 = 12;
+pub const UI_TEXT_MAX: u32 = 18;
+pub const UI_TEXT_DEFAULT: u32 = 14;
+
+pub fn step_opacity(cur: u32, dir: i32, min: u32) -> u32 {
+    let next = cur as i32 + dir * OPACITY_STEP as i32;
+    next.clamp(min as i32, OPACITY_MAX as i32) as u32
+}
+
+pub fn step_sidebar(cur: u32, dir: i32) -> u32 {
+    let next = cur as i32 + dir * SIDEBAR_W_STEP as i32;
+    next.clamp(SIDEBAR_W_MIN as i32, SIDEBAR_W_MAX as i32) as u32
+}
+
+pub fn step_ui_text(cur: u32, dir: i32) -> u32 {
+    (cur as i32 + dir).clamp(UI_TEXT_MIN as i32, UI_TEXT_MAX as i32) as u32
+}
+
+/// Body text is `text_sm` (0.875rem). Scale the window rem so that size matches `px_size`.
+pub fn rem_for_ui_text(px_size: u32) -> f32 {
+    px_size as f32 / 0.875
+}
+
+pub const GRID_SIZES: [u32; 6] = [32, 48, 64, 96, 128, 160];
+pub const LIST_SIZES: [u32; 5] = [16, 22, 32, 48, 64];
+
+impl Config {
+    /// Defaults used before the saved file is read. Kept separate so tests do not touch the real config.
+    pub fn defaults() -> Self {
+        let home = fsops::home_dir();
+        let mut pins: Vec<PathBuf> = vec![home.clone()];
+        for (key, p) in fsops::user_dirs() {
+            if key == "DESKTOP" {
+                continue;
+            }
+            if p.is_dir() && *p != home && !pins.contains(p) {
+                pins.push(p.clone());
+            }
+        }
+        Config {
+            view: ViewMode::Details,
+            show_hidden: false,
+            preview: false,
+            sort_key: SortKey::Name,
+            sort_asc: true,
+            folders_first: true,
+            hidden_last: false,
+            pins,
+            single_click: fsops::kde_single_click(),
+            thumbnails: true,
+            grid_icon: 64,
+            list_icon: 22,
+            confirm_delete: true,
+            confirm_trash: false,
+            startup: Startup::Home,
+            last_path: None,
+            status_bar: true,
+            theme: ThemeMode::System,
+            folders_panel: false,
+            tags: false,
+            animations: true,
+            anim_speed: AnimSpeed::Normal,
+            transparency: false,
+            backdrop: Backdrop::Blurred,
+            opacity: 82,
+            content_opacity: 90,
+            menu_opacity: 94,
+            folder_sizes: false,
+            group_by: GroupBy::None,
+            sync_views: false,
+            folder_views: std::collections::HashMap::new(),
+            show_extensions: true,
+            relative_dates: false,
+            density: Density::Comfortable,
+            browse_archives: true,
+            checkboxes: false,
+            git_status: true,
+            show_recent: false,
+            show_quick: false,
+            menu_open_with: true,
+            menu_media: true,
+            menu_image: true,
+            menu_checksums: false,
+            menu_copy_name: false,
+            menu_copy_path: false,
+            menu_terminal: true,
+            menu_editor: true,
+            menu_share: true,
+            menu_compress: true,
+            menu_delete: false,
+            menu_hex: false,
+            restore_session: false,
+            show_network: false,
+            default_file_manager: false,
+            menu_duplicate: true,
+            menu_run: false,
+            menu_mount: false,
+            menu_exec: false,
+            menu_copy_uri: false,
+            menu_calc_size: true,
+            folder_previews: true,
+            folder_counts: false,
+            dblclick_up: false,
+            confirm_close_tabs: false,
+            remember_window: true,
+            show_places: true,
+            show_devices: true,
+            show_trash: true,
+            search_everywhere_default: false,
+            show_command_bar: true,
+            hide_single_tab: false,
+            address_breadcrumbs: true,
+            sidebar_width: SIDEBAR_W_DEFAULT,
+            status_counts: true,
+            status_selection: true,
+            status_free: true,
+            grid_sizes: false,
+            ui_text: UI_TEXT_DEFAULT,
+            confirm_replace: true,
+            middle_click_tab: true,
+            preferred_terminal: String::new(),
+            preferred_editor: String::new(),
+            win_x: None,
+            win_y: None,
+            win_w: None,
+            win_h: None,
+            network_places: Vec::new(),
+            session: Vec::new(),
+            session_active: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn load_defaults_for_test() -> Self {
+        Self::defaults()
+    }
+
+    pub fn load() -> Self {
+        let mut cfg = Self::defaults();
+        let Ok(raw) = fs::read_to_string(fsops::config_dir().join("config")) else { return cfg };
+        let mut saved_pins = Vec::new();
+        let mut saw_pins = false;
+        let mut saw_quick = false;
+        let mut saw_menu_path = false;
+        let mut saw_open_with_back = false;
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let on = v == "1";
+            match k {
+                "view" => {
+                    cfg.view = match v {
+                        "grid" => ViewMode::Grid,
+                        "columns" => ViewMode::Columns,
+                        "list" => ViewMode::List,
+                        "cards" => ViewMode::Cards,
+                        "adaptive" => ViewMode::Adaptive,
+                        _ => ViewMode::Details,
+                    }
+                }
+                "hidden" => cfg.show_hidden = on,
+                "preview" => cfg.preview = on,
+                "asc" => cfg.sort_asc = v != "0",
+                "folders_first" => cfg.folders_first = on,
+                "hidden_last" => cfg.hidden_last = on,
+                "sort" => cfg.sort_key = SortKey::parse(v),
+                "single_click" => cfg.single_click = on,
+                "thumbnails" => cfg.thumbnails = on,
+                "grid_icon" => cfg.grid_icon = v.parse().unwrap_or(64),
+                "list_icon" => cfg.list_icon = v.parse().unwrap_or(22),
+                "confirm_delete" => cfg.confirm_delete = on,
+                "confirm_trash" => cfg.confirm_trash = on,
+                "startup_last" => {
+                    if on {
+                        cfg.startup = Startup::Last;
+                    }
+                }
+                "startup" => {
+                    cfg.startup = match v {
+                        "personal" => Startup::Personal,
+                        "last" => Startup::Last,
+                        _ => Startup::Home,
+                    };
+                }
+                "last_path" => cfg.last_path = Some(PathBuf::from(v)),
+                "status_bar" => cfg.status_bar = on,
+                "folders_panel" => cfg.folders_panel = on,
+                "tags" => cfg.tags = on,
+                "animations" => cfg.animations = on,
+                "anim_speed" => {
+                    cfg.anim_speed = match v {
+                        "slow" => AnimSpeed::Slow,
+                        "fast" => AnimSpeed::Fast,
+                        _ => AnimSpeed::Normal,
+                    }
+                }
+                "transparency" => cfg.transparency = on,
+                "backdrop" => {
+                    cfg.backdrop = match v {
+                        "clear" => Backdrop::Clear,
+                        _ => Backdrop::Blurred,
+                    }
+                }
+                "opacity" => cfg.opacity = v.parse().unwrap_or(82).clamp(OPACITY_MIN, OPACITY_MAX),
+                "content_opacity" => {
+                    cfg.content_opacity = v.parse().unwrap_or(90).clamp(CONTENT_OPACITY_MIN, OPACITY_MAX)
+                }
+                "menu_opacity" => cfg.menu_opacity = v.parse().unwrap_or(94).clamp(MENU_OPACITY_MIN, OPACITY_MAX),
+                "folder_sizes" => cfg.folder_sizes = on,
+                "group" => cfg.group_by = GroupBy::parse(v),
+                "sync_views" => cfg.sync_views = on,
+                "show_extensions" => cfg.show_extensions = on,
+                "relative_dates" => cfg.relative_dates = on,
+                "density" => {
+                    cfg.density = match v {
+                        "compact" => Density::Compact,
+                        "spacious" => Density::Spacious,
+                        _ => Density::Comfortable,
+                    }
+                }
+                "browse_archives" => cfg.browse_archives = on,
+                "checkboxes" => cfg.checkboxes = on,
+                "git_status" => cfg.git_status = on,
+                "show_recent" => cfg.show_recent = on,
+                "show_quick" => {
+                    saw_quick = true;
+                    cfg.show_quick = on;
+                }
+                "menu_open_with" => cfg.menu_open_with = on,
+                "open_with_back" => saw_open_with_back = on,
+                "menu_media" => cfg.menu_media = on,
+                "menu_image" => cfg.menu_image = on,
+                "menu_checksums" => cfg.menu_checksums = on,
+                "menu_copy_name" => cfg.menu_copy_name = on,
+                "menu_copy_path" => {
+                    saw_menu_path = true;
+                    cfg.menu_copy_path = on;
+                }
+                "menu_terminal" => cfg.menu_terminal = on,
+                "menu_editor" => cfg.menu_editor = on,
+                "menu_share" => cfg.menu_share = on,
+                "menu_compress" => cfg.menu_compress = on,
+                "menu_delete" => cfg.menu_delete = on,
+                "menu_hex" => cfg.menu_hex = on,
+                "folder_view" => {
+                    let mut parts = v.split('\t');
+                    if let (Some(path), Some(view), Some(sort), Some(asc), Some(group)) =
+                        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+                    {
+                        cfg.folder_views.insert(
+                            PathBuf::from(path),
+                            FolderView {
+                                view: match view {
+                                    "grid" => ViewMode::Grid,
+                                    "columns" => ViewMode::Columns,
+                                    "list" => ViewMode::List,
+                                    "cards" => ViewMode::Cards,
+                                    "adaptive" => ViewMode::Adaptive,
+                                    _ => ViewMode::Details,
+                                },
+                                sort_key: SortKey::parse(sort),
+                                sort_asc: asc != "0",
+                                group_by: GroupBy::parse(group),
+                            },
+                        );
+                    }
+                }
+                "theme" => {
+                    cfg.theme = match v {
+                        "dark" => ThemeMode::Dark,
+                        "light" => ThemeMode::Light,
+                        _ => ThemeMode::System,
+                    }
+                }
+                "pins" => saw_pins = true,
+                "pin" => saved_pins.push(PathBuf::from(v)),
+                "restore_session" => cfg.restore_session = on,
+                "show_network" => cfg.show_network = on,
+                "default_file_manager" => cfg.default_file_manager = on,
+                "menu_duplicate" => cfg.menu_duplicate = on,
+                "menu_run" => cfg.menu_run = on,
+                "menu_mount" => cfg.menu_mount = on,
+                "menu_exec" => cfg.menu_exec = on,
+                "menu_copy_uri" => cfg.menu_copy_uri = on,
+                "menu_calc_size" => cfg.menu_calc_size = on,
+                "folder_previews" => cfg.folder_previews = on,
+                "folder_counts" => cfg.folder_counts = on,
+                "dblclick_up" => cfg.dblclick_up = on,
+                "confirm_close_tabs" => cfg.confirm_close_tabs = on,
+                "remember_window" => cfg.remember_window = on,
+                "show_places" => cfg.show_places = on,
+                "show_devices" => cfg.show_devices = on,
+                "show_trash" => cfg.show_trash = on,
+                "search_everywhere_default" => cfg.search_everywhere_default = on,
+                "show_command_bar" => cfg.show_command_bar = on,
+                "hide_single_tab" => cfg.hide_single_tab = on,
+                "address_breadcrumbs" => cfg.address_breadcrumbs = on,
+                "sidebar_width" => {
+                    cfg.sidebar_width = v.parse().unwrap_or(SIDEBAR_W_DEFAULT).clamp(SIDEBAR_W_MIN, SIDEBAR_W_MAX)
+                }
+                "status_counts" => cfg.status_counts = on,
+                "status_selection" => cfg.status_selection = on,
+                "status_free" => cfg.status_free = on,
+                "grid_sizes" => cfg.grid_sizes = on,
+                "ui_text" => cfg.ui_text = v.parse().unwrap_or(UI_TEXT_DEFAULT).clamp(UI_TEXT_MIN, UI_TEXT_MAX),
+                "confirm_replace" => cfg.confirm_replace = on,
+                "middle_click_tab" => cfg.middle_click_tab = on,
+                "preferred_terminal" => cfg.preferred_terminal = v.to_string(),
+                "preferred_editor" => cfg.preferred_editor = v.to_string(),
+                "win_x" => cfg.win_x = v.parse().ok(),
+                "win_y" => cfg.win_y = v.parse().ok(),
+                "win_w" => cfg.win_w = v.parse().ok(),
+                "win_h" => cfg.win_h = v.parse().ok(),
+                "net" => {
+                    if fsops::is_remote_uri(v) && !cfg.network_places.iter().any(|u| u == v) {
+                        cfg.network_places.push(v.to_string());
+                    }
+                }
+                "sactive" => cfg.session_active = v.parse().unwrap_or(0),
+                "stab" => {
+                    let mut parts = v.split('\t');
+                    let active_pane = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let panes: Vec<PathBuf> = parts.filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+                    if !panes.is_empty() {
+                        cfg.session.push(SessionTab { active_pane, panes });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if saw_pins {
+            cfg.pins = saved_pins.into_iter().filter(|p| p.is_dir() && !fsops::is_desktop_dir(p)).collect();
+        } else {
+            cfg.pins.retain(|p| !fsops::is_desktop_dir(p));
+        }
+        if !saw_quick {
+            cfg.show_quick = false;
+            cfg.show_recent = false;
+        }
+        if !saw_menu_path {
+            cfg.menu_checksums = false;
+            cfg.menu_copy_name = false;
+            cfg.menu_copy_path = false;
+            cfg.menu_delete = false;
+            cfg.menu_hex = false;
+        }
+        // Open With was hidden by an earlier default. Bring it back once, then keep the user's choice.
+        if !saw_open_with_back {
+            cfg.menu_open_with = true;
+        }
+        cfg
+    }
+
+    pub fn save(&self) {
+        let sort = self.sort_key.as_str();
+        let theme = match self.theme {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let b = |x: bool| x as u8;
+        let mut s = format!(
+            "view={}\nhidden={}\npreview={}\nsort={}\nasc={}\nfolders_first={}\nhidden_last={}\nsingle_click={}\nthumbnails={}\n\
+             grid_icon={}\nlist_icon={}\nconfirm_delete={}\nconfirm_trash={}\nstartup_last={}\nstatus_bar={}\n\
+             folders_panel={}\ntags={}\nanimations={}\nanim_speed={}\ntransparency={}\nbackdrop={}\n\
+             opacity={}\ncontent_opacity={}\nmenu_opacity={}\nfolder_sizes={}\ngroup={}\nsync_views={}\ntheme={}\n\
+             startup={}\nshow_extensions={}\nrelative_dates={}\ndensity={}\nbrowse_archives={}\ncheckboxes={}\ngit_status={}\nshow_recent={}\nshow_quick={}\n\
+             menu_open_with={}\nmenu_media={}\nmenu_image={}\nmenu_checksums={}\nmenu_copy_name={}\nmenu_copy_path={}\nmenu_terminal={}\nmenu_editor={}\nmenu_share={}\nmenu_compress={}\nmenu_delete={}\nmenu_hex={}\nrestore_session={}\nshow_network={}\ndefault_file_manager={}\npins=1\n",
+            match self.view {
+                ViewMode::Grid => "grid",
+                ViewMode::Columns => "columns",
+                ViewMode::List => "list",
+                ViewMode::Cards => "cards",
+                ViewMode::Adaptive => "adaptive",
+                ViewMode::Details => "details",
+            },
+            b(self.show_hidden),
+            b(self.preview),
+            sort,
+            b(self.sort_asc),
+            b(self.folders_first),
+            b(self.hidden_last),
+            b(self.single_click),
+            b(self.thumbnails),
+            self.grid_icon,
+            self.list_icon,
+            b(self.confirm_delete),
+            b(self.confirm_trash),
+            b(self.startup == Startup::Last),
+            b(self.status_bar),
+            b(self.folders_panel),
+            b(self.tags),
+            b(self.animations),
+            match self.anim_speed {
+                AnimSpeed::Slow => "slow",
+                AnimSpeed::Normal => "normal",
+                AnimSpeed::Fast => "fast",
+            },
+            b(self.transparency),
+            match self.backdrop {
+                Backdrop::Clear => "clear",
+                Backdrop::Blurred => "blurred",
+            },
+            self.opacity,
+            self.content_opacity,
+            self.menu_opacity,
+            b(self.folder_sizes),
+            self.group_by.key(),
+            b(self.sync_views),
+            theme,
+            match self.startup {
+                Startup::Personal => "personal",
+                Startup::Last => "last",
+                Startup::Home => "home",
+            },
+            b(self.show_extensions),
+            b(self.relative_dates),
+            match self.density {
+                Density::Compact => "compact",
+                Density::Spacious => "spacious",
+                Density::Comfortable => "comfortable",
+            },
+            b(self.browse_archives),
+            b(self.checkboxes),
+            b(self.git_status),
+            b(self.show_recent),
+            b(self.show_quick),
+            b(self.menu_open_with),
+            b(self.menu_media),
+            b(self.menu_image),
+            b(self.menu_checksums),
+            b(self.menu_copy_name),
+            b(self.menu_copy_path),
+            b(self.menu_terminal),
+            b(self.menu_editor),
+            b(self.menu_share),
+            b(self.menu_compress),
+            b(self.menu_delete),
+            b(self.menu_hex),
+            b(self.restore_session),
+            b(self.show_network),
+            b(self.default_file_manager),
+        );
+        if let Some(p) = &self.last_path {
+            s.push_str(&format!("last_path={}\n", p.display()));
+        }
+        for p in &self.pins {
+            if fsops::is_desktop_dir(p) {
+                continue;
+            }
+            s.push_str(&format!("pin={}\n", p.display()));
+        }
+        for uri in &self.network_places {
+            s.push_str(&format!("net={uri}\n"));
+        }
+        s.push_str(&format!("sactive={}\n", self.session_active));
+        for tab in &self.session {
+            let panes = tab.panes.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t");
+            s.push_str(&format!("stab={}\t{}\n", tab.active_pane, panes));
+        }
+        if !self.sync_views {
+            for (path, fv) in &self.folder_views {
+                let view = match fv.view {
+                    ViewMode::Grid => "grid",
+                    ViewMode::Columns => "columns",
+                    ViewMode::List => "list",
+                    ViewMode::Cards => "cards",
+                    ViewMode::Adaptive => "adaptive",
+                    ViewMode::Details => "details",
+                };
+                let sort = fv.sort_key.as_str();
+                s.push_str(&format!(
+                    "folder_view={}\t{}\t{}\t{}\t{}\n",
+                    path.display(),
+                    view,
+                    sort,
+                    fv.sort_asc as u8,
+                    fv.group_by.key()
+                ));
+            }
+        }
+        s.push_str(&format!(
+            "menu_duplicate={}\nmenu_run={}\nmenu_mount={}\nmenu_exec={}\nmenu_copy_uri={}\nmenu_calc_size={}\n\
+             folder_previews={}\nfolder_counts={}\ndblclick_up={}\nconfirm_close_tabs={}\nremember_window={}\n\
+             show_places={}\nshow_devices={}\nshow_trash={}\nsearch_everywhere_default={}\n\
+             show_command_bar={}\nhide_single_tab={}\naddress_breadcrumbs={}\nsidebar_width={}\n\
+             status_counts={}\nstatus_selection={}\nstatus_free={}\ngrid_sizes={}\nui_text={}\n\
+             confirm_replace={}\nmiddle_click_tab={}\npreferred_terminal={}\npreferred_editor={}\n\
+             open_with_back=1\n",
+            b(self.menu_duplicate),
+            b(self.menu_run),
+            b(self.menu_mount),
+            b(self.menu_exec),
+            b(self.menu_copy_uri),
+            b(self.menu_calc_size),
+            b(self.folder_previews),
+            b(self.folder_counts),
+            b(self.dblclick_up),
+            b(self.confirm_close_tabs),
+            b(self.remember_window),
+            b(self.show_places),
+            b(self.show_devices),
+            b(self.show_trash),
+            b(self.search_everywhere_default),
+            b(self.show_command_bar),
+            b(self.hide_single_tab),
+            b(self.address_breadcrumbs),
+            self.sidebar_width,
+            b(self.status_counts),
+            b(self.status_selection),
+            b(self.status_free),
+            b(self.grid_sizes),
+            self.ui_text,
+            b(self.confirm_replace),
+            b(self.middle_click_tab),
+            self.preferred_terminal,
+            self.preferred_editor,
+        ));
+        if let (Some(x), Some(y), Some(w), Some(h)) = (self.win_x, self.win_y, self.win_w, self.win_h) {
+            s.push_str(&format!("win_x={x}\nwin_y={y}\nwin_w={w}\nwin_h={h}\n"));
+        }
+        let dir = fsops::config_dir();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("config"), s);
+    }
+
+    pub fn opts(&self) -> ViewOpts {
+        ViewOpts {
+            show_hidden: self.show_hidden,
+            sort_key: self.sort_key,
+            sort_asc: self.sort_asc,
+            folders_first: self.folders_first,
+            hidden_last: self.hidden_last,
+            show_tags: self.tags,
+            group_by: self.group_by,
+        }
+    }
+
+    pub fn remember_folder_view(&mut self, path: &PathBuf) {
+        if self.sync_views || fsops::is_home_page(path) {
+            return;
+        }
+        self.folder_views.insert(
+            path.clone(),
+            FolderView {
+                view: self.view,
+                sort_key: self.sort_key,
+                sort_asc: self.sort_asc,
+                group_by: self.group_by,
+            },
+        );
+        if self.folder_views.len() > 400 {
+            if let Some(old) = self.folder_views.keys().next().cloned() {
+                self.folder_views.remove(&old);
+            }
+        }
+    }
+
+    pub fn apply_folder_view(&mut self, path: &PathBuf) {
+        if self.sync_views {
+            return;
+        }
+        if let Some(fv) = self.folder_views.get(path).copied() {
+            self.view = fv.view;
+            self.sort_key = fv.sort_key;
+            self.sort_asc = fv.sort_asc;
+            self.group_by = fv.group_by;
+        }
+    }
+
+    pub fn chrome_alpha(&self) -> f32 {
+        if self.transparency { self.opacity as f32 / 100.0 } else { 1.0 }
+    }
+
+    pub fn content_alpha(&self) -> f32 {
+        if self.transparency { self.content_opacity as f32 / 100.0 } else { 1.0 }
+    }
+
+    pub fn menu_alpha(&self) -> f32 {
+        if self.transparency { self.menu_opacity as f32 / 100.0 } else { 1.0 }
+    }
+
+    pub fn window_background(&self) -> gpui::WindowBackgroundAppearance {
+        if !self.transparency {
+            gpui::WindowBackgroundAppearance::Opaque
+        } else if self.backdrop == Backdrop::Blurred {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Transparent
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_start_off_and_opacity_steps_stay_in_range() {
+        assert!(!Config::load_defaults_for_test().tags);
+        assert_eq!(step_opacity(40, -1, OPACITY_MIN), 40);
+        assert_eq!(step_opacity(100, 1, OPACITY_MIN), 100);
+        assert_eq!(step_opacity(82, 1, OPACITY_MIN), 87);
+        assert_eq!(AnimSpeed::Normal.scale(100), 100);
+        assert!(AnimSpeed::Slow.scale(100) > 100);
+        assert!(AnimSpeed::Fast.scale(100) < 100);
+        let mut cfg = Config::load_defaults_for_test();
+        assert_eq!(cfg.chrome_alpha(), 1.0);
+        cfg.transparency = true;
+        cfg.opacity = 80;
+        assert!((cfg.chrome_alpha() - 0.8).abs() < f32::EPSILON);
+        assert_eq!(cfg.window_background(), gpui::WindowBackgroundAppearance::Blurred);
+        cfg.backdrop = Backdrop::Clear;
+        assert_eq!(cfg.window_background(), gpui::WindowBackgroundAppearance::Transparent);
+        assert!(cfg.show_extensions);
+        assert!(!cfg.checkboxes);
+        assert!(cfg.git_status);
+        assert!(cfg.browse_archives);
+        assert_eq!(cfg.startup, Startup::Home);
+        assert_eq!(Density::Compact.min_row(), 24.0);
+        let (grid_w, grid_h) = grid_dims_for(96, Density::Comfortable, false);
+        assert!(grid_w > 140.0, "grid cells should leave room around a 96px icon: {grid_w}");
+        assert!(grid_h > 96.0 + Density::Comfortable.grid_label_h());
+        assert_eq!(tile_cols(1000.0, grid_w, Density::Comfortable), 6);
+        assert!(tile_cols(400.0, grid_w, Density::Comfortable) >= 1);
+        assert!(!cfg.show_recent);
+        assert!(!cfg.show_quick);
+        assert!(cfg.pins.iter().all(|p| !fsops::is_desktop_dir(p)));
+        assert!(cfg.menu_media);
+        assert!(!cfg.menu_checksums);
+        assert!(cfg.menu_open_with);
+        assert!(!cfg.menu_copy_name);
+        assert!(!cfg.menu_copy_path);
+        assert!(!cfg.menu_delete);
+        assert!(!cfg.menu_hex);
+        assert!(!cfg.restore_session);
+        assert!(!cfg.show_network);
+        assert!(!cfg.default_file_manager);
+        assert!(cfg.menu_duplicate && cfg.menu_calc_size);
+        assert!(!cfg.menu_run && !cfg.menu_mount && !cfg.menu_exec && !cfg.menu_copy_uri);
+        assert!(cfg.folder_previews && cfg.show_places && cfg.show_devices && cfg.show_trash);
+        assert!(!cfg.folder_counts && !cfg.dblclick_up && !cfg.confirm_close_tabs);
+        assert!(cfg.remember_window);
+        assert!(!cfg.search_everywhere_default);
+        assert!(cfg.show_command_bar && cfg.address_breadcrumbs && cfg.status_counts && cfg.status_selection && cfg.status_free);
+        assert!(!cfg.hide_single_tab && !cfg.grid_sizes);
+        assert!(cfg.confirm_replace && cfg.middle_click_tab);
+        assert_eq!(cfg.sidebar_width, SIDEBAR_W_DEFAULT);
+        assert_eq!(cfg.ui_text, UI_TEXT_DEFAULT);
+        assert_eq!(step_sidebar(SIDEBAR_W_MIN, -1), SIDEBAR_W_MIN);
+        assert_eq!(step_ui_text(UI_TEXT_MAX, 1), UI_TEXT_MAX);
+        let (_, plain) = grid_dims_for(96, Density::Comfortable, false);
+        let (_, sized) = grid_dims_for(96, Density::Comfortable, true);
+        assert!(sized > plain);
+        assert!((rem_for_ui_text(14) - 16.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn grid_selection_scrolls_to_the_visual_row() {
+        let mut pane = Pane::new(std::path::PathBuf::from("/tmp"));
+        pane.entries = (0..10)
+            .map(|i| crate::fsops::Entry {
+                name: format!("f{i}").into(),
+                path: std::path::PathBuf::from(format!("/tmp/f{i}")),
+                is_dir: false,
+                is_symlink: false,
+                size: 1,
+                modified: None,
+                created: None,
+                accessed: None,
+                rating: 0,
+                comment: "".into(),
+                kind: "file".into(),
+                size_text: "1 B".into(),
+                date_text: "".into(),
+                icon: None,
+                thumb: None,
+                folder_previews: Vec::new(),
+                is_image: false,
+                thumb_kind: None,
+                tags: Vec::new(),
+                subtitle: "".into(),
+                hidden: false,
+                lname: format!("f{i}"),
+            })
+            .collect();
+        pane.rebuild_visual(GroupBy::None, 3);
+        assert_eq!(pane.list_cols, 3);
+        assert_eq!(pane.visual_row_of(0), 0);
+        assert_eq!(pane.visual_row_of(7), 2);
+        assert_eq!(pane.visual_row_of(9), 3);
+    }
+}
