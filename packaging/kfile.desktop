@@ -7,6 +7,6 @@ Exec=kfile %U
 StartupNotify=true
 Icon=kfile
 Terminal=false
-Categories=System;FileTools;FileManager;Utility;
+Categories=System;FileManager;
 MimeType=inode/directory;
 StartupWMClass=kfile

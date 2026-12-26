@@ -232,7 +232,7 @@ pub fn desktop_entry_text(exec: &Path) -> String {
          TryExec={}\n\
          Icon=kfile\n\
          Terminal=false\n\
-         Categories=System;FileTools;FileManager;Utility;\n\
+         Categories=System;FileManager;\n\
          MimeType=inode/directory;\n\
          StartupNotify=true\n\
          StartupWMClass=kfile\n",
@@ -250,8 +250,29 @@ pub fn install_desktop_entry() {
     let exec = launch_bin();
     let _ = fs::write(apps.join(DESKTOP_ID), desktop_entry_text(&exec));
     let _ = fs::write(icons.join("kfile.svg"), ICON_SVG);
+    remove_duplicate_launchers(&apps);
     if fsops::has_tool("update-desktop-database") {
         let _ = Command::new("update-desktop-database").arg(&apps).status();
+    }
+}
+
+/// AppImage integration can install a second launcher for the same build.
+/// Keep `kfile.desktop` and drop the extra entry.
+fn remove_duplicate_launchers(apps: &Path) {
+    let Ok(entries) = fs::read_dir(apps) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some(DESKTOP_ID) {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        let is_kfile = text.lines().any(|line| line == "Name=kfile" || line == "StartupWMClass=kfile");
+        if is_kfile {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -626,5 +647,22 @@ mod tests {
         let text = desktop_entry_text(Path::new("/home/six/My Apps/Files.AppImage"));
         assert!(text.contains("Exec=\"/home/six/My Apps/Files.AppImage\" %U"));
         assert!(text.contains("MimeType=inode/directory;"));
+        assert!(text.contains("Name=kfile"));
+        assert!(text.contains("Categories=System;FileManager;"));
+    }
+
+    #[test]
+    fn duplicate_kfile_launchers_are_removed() {
+        let dir = std::env::temp_dir().join(format!("kfile-launchers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("kfile.desktop"), "Name=kfile\n").unwrap();
+        fs::write(dir.join("kfile-x86_64-alpha.desktop"), "Name=kfile\nStartupWMClass=kfile\n").unwrap();
+        fs::write(dir.join("kfiles.desktop"), "Name=Files\nStartupWMClass=kfiles\n").unwrap();
+        remove_duplicate_launchers(&dir);
+        assert!(dir.join("kfile.desktop").exists());
+        assert!(!dir.join("kfile-x86_64-alpha.desktop").exists());
+        assert!(dir.join("kfiles.desktop").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
