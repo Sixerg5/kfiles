@@ -112,29 +112,11 @@ pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"));
-    let dir = base.join("kfile");
-    adopt_legacy_files(&dir, &base.join("kfiles"));
-    dir
+    base.join("kfiles")
 }
 
 pub fn cache_dir() -> PathBuf {
-    cache_home().join("kfile")
-}
-
-/// Copies settings from the earlier `kfiles` folder the first time kfile starts.
-fn adopt_legacy_files(dir: &Path, legacy: &Path) {
-    if dir.join("config").exists() || !legacy.is_dir() {
-        return;
-    }
-    let _ = fs::create_dir_all(dir);
-    let Ok(entries) = fs::read_dir(legacy) else { return };
-    for entry in entries.flatten() {
-        let src = entry.path();
-        let dest = dir.join(entry.file_name());
-        if src.is_file() && !dest.exists() {
-            let _ = fs::copy(&src, &dest);
-        }
-    }
+    cache_home().join("kfiles")
 }
 
 pub fn trash_files_dir() -> PathBuf {
@@ -4636,7 +4618,7 @@ pub fn debug_enabled() -> bool {
 macro_rules! dbg_log {
     ($($arg:tt)*) => {
         if $crate::fsops::debug_enabled() {
-            eprintln!("[kfile] {}", format!($($arg)*));
+            eprintln!("[kfiles] {}", format!($($arg)*));
         }
     };
 }

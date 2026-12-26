@@ -1,8 +1,8 @@
-# kfile
+# kfiles
 
-**Alpha.** kfile is an early public build. It can still lose data. Keep another copy of anything important, and do not make it your only file manager yet.
+**Alpha.** kfiles is an early public build. It can still lose data. Keep another copy of anything important, and do not make it your only file manager yet.
 
-kfile is a file manager for Linux inspired by Files (files-community/files) and Dolphin, written in Rust with
+kfiles is a file manager for Linux inspired by Files (files-community/files) and Dolphin, written in Rust with
 [GPUI](https://github.com/zed-industries/gpui). It is not a line-by-line port. It reimplements that kind of
 file-manager UX natively and uses Linux system APIs.
 
@@ -10,26 +10,26 @@ License: MIT. See `LICENSE`.
 
 ## Get the Alpha
 
-Source and downloads: https://github.com/Sixerg5/kfile
+Source and downloads: https://github.com/Sixerg5/kfiles
 
-The Alpha build is `kfile-x86_64-alpha.AppImage`.
+The Alpha build is `kfiles-x86_64-alpha.AppImage`.
 
 ```bash
-chmod +x kfile-x86_64-alpha.AppImage
-./kfile-x86_64-alpha.AppImage
+chmod +x kfiles-x86_64-alpha.AppImage
+./kfiles-x86_64-alpha.AppImage
 ```
 
 The AppImage needs the host Vulkan, Wayland or X11, fontconfig, and xkbcommon libraries. Mounting USB sticks needs `udisks2`. Video and PDF thumbnails need `ffmpegthumbnailer` or `ffmpeg`, and `pdftoppm`.
 
 ## Report a bug
 
-Open an issue at https://github.com/Sixerg5/kfile/issues
+Open an issue at https://github.com/Sixerg5/kfiles/issues
 
 Say what you did, what you expected, and what happened. Include the Alpha AppImage name and whether you are on KDE, GNOME, Wayland, or X11. If a file operation went wrong, say which files were involved and whether Undo or Trash still has them.
 
 ## Ported from Files (see PARITY.md)
-- **Computer** start page with drives (Quick access and recent files can be turned on in Configure kfile)
-- **Network places**: type `smb://` or `sftp://` in the address bar, pin the share, and reopen it from the sidebar. The Network section stays hidden until you turn it on in Configure kfile.
+- **Computer** start page with drives (Quick access and recent files can be turned on in Configure kfiles)
+- **Network places**: type `smb://` or `sftp://` in the address bar, pin the share, and reopen it from the sidebar. The Network section stays hidden until you turn it on in Configure kfiles.
 - **Session restore** is a setting and stays off until you turn it on
 - **Search as you type** in the address bar, with This folder or Everywhere
 - **Archives**: create ZIP, tar, tar.gz and 7z
@@ -48,9 +48,9 @@ Say what you did, what you expected, and what happened. Include the Alpha AppIma
   so browsers and other apps can "Show in folder". A second launch hands its paths to the running window.
 - **Shared recent files**: opening a file updates `recently-used.xbel` (GNOME/GTK) and KDE `RecentDocuments`.
 - **KDE and GNOME settings**: colours, icons, single-click and the default terminal follow kdeglobals when
-  present, otherwise GNOME `gsettings`. A user `kfile.desktop` is installed on launch.
+  present, otherwise GNOME `gsettings`. A user `kfiles.desktop` is installed on launch.
 - **Default file manager** is a setting and stays off until you turn it on, so Dolphin or GNOME Files keeps
-  handling folders until you choose kfile.
+  handling folders until you choose kfiles.
 - Debug aids: `KFILES_DEBUG=1` logs events; `KFILES_LSBLK_FILE=<file>` pretends the devices in a saved
   `lsblk -P -b -o NAME,PATH,LABEL,FSTYPE,SIZE,MOUNTPOINT,RM,HOTPLUG,TYPE,MODEL,PKNAME` listing exist.
 - Needs `udisks2` for mounting (standard on KDE and GNOME).
@@ -58,7 +58,7 @@ Say what you did, what you expected, and what happened. Include the Alpha AppIma
 ## Animations
 Menus, dialogs, the command palette and the status center slide in, folder listings and the Computer page
 slide in, the information panel and folders panel slide in when opened, progress and usage bars glide, settings
-toggles slide, and the activity indicator pulses while busy. Configure kfile can turn animations off or set
+toggles slide, and the activity indicator pulses while busy. Configure kfiles can turn animations off or set
 their speed to Slow, Normal or Fast.
 
 ## Features (Dolphin-inspired behaviour)
@@ -73,7 +73,7 @@ their speed to Slow, Normal or Fast.
   Media files can open in **MediaInfo**, VLC or mpv, and extract audio when those tools exist.
   Text editor, KDE Connect and terminal actions appear when the matching software is installed,
   each with that program's icon. Checksums, hex dump, copy name/location and
-  permanent delete stay off until you turn them on in Configure kfile → **Context menu**.
+  permanent delete stay off until you turn them on in Configure kfiles → **Context menu**.
 - **Drag and drop**: between panes, onto folders and Places, from other apps, and (Wayland) out to other apps.
   Dropping asks Move / Copy / Link Here like Dolphin (Ctrl = copy, Shift = move, no menu).
 - **Single-click or double-click to open**, defaulting to your KDE or GNOME setting
@@ -85,13 +85,13 @@ their speed to Slow, Normal or Fast.
 - **File operations** with background progress and Undo (Ctrl+Z): copy, move, rename, new folder/file, Trash,
   restore, delete permanently, compress/extract. Copy and paste work with Dolphin and other apps.
   Opening a folder or file from the command line or a desktop launcher works too.
-- **Search**: type in the omnibar to filter, Enter to search subfolders; Ctrl+Shift+F or a `?` prefix searches inside files; optional **tags** stored in `user.xdg.tags` (shared with Dolphin), off until you turn them on in Configure kfile
+- **Search**: type in the omnibar to filter, Enter to search subfolders; Ctrl+Shift+F or a `?` prefix searches inside files; optional **tags** stored in `user.xdg.tags` (shared with Dolphin), off until you turn them on in Configure kfiles
 - **Archives**: double-click to browse inside zip, tar, 7z, rar, iso and other common formats; copy items out or extract; archives stay read-only until extracted
 - **Preview**: images, PDF pages, video frames, audio details, archive listings, Office/EPUB text, other text files, and a hex view for everything else
 - **Rubber-band selection**, **group by** name/date/type/size, and **per-folder views** (each folder can remember its layout)
 - **Bulk rename** (F2 with several items selected): `{name}`, `{stem}`, `{ext}`, `{date}`, `{n}`, `{n:02}`
 - **Places, Devices** (with usage bars) and Trash in the sidebar
-- **Configure kfile** dialog (Ctrl+,): click behaviour, thumbnails, hidden files, folders first, tags, icon sizes,
+- **Configure kfiles** dialog (Ctrl+,): click behaviour, thumbnails, hidden files, folders first, tags, icon sizes,
   confirmations, startup folder, status bar, folders panel, folder sizes, theme (system/dark/light), animations and their speed,
   and transparency (clear or blurred backdrop, plus separate opacity for the window, the file listing and menus).
   Layout can hide the command bar, hide the tab strip while one tab is open, switch the address bar to the full path,
@@ -99,7 +99,7 @@ their speed to Slow, Normal or Fast.
   text size. Behaviour can skip the replace prompt (existing files are kept) and turn off middle-click to open a tab.
 - Colours, font and icons follow KDE (`kdeglobals`) or GNOME (`gsettings`)
 
-Run with `KFILES_DEBUG=1 ./kfile-x86_64-alpha.AppImage` to log drag/drop, menu and thumbnail events.
+Run with `KFILES_DEBUG=1 ./kfiles-x86_64-alpha.AppImage` to log drag/drop, menu and thumbnail events.
 
 ## Keys
 | Key | Action | Key | Action |
@@ -127,7 +127,7 @@ Arch: `sudo pacman -S --needed base-devel clang cmake fontconfig wayland libxkbc
 Debian/Ubuntu: `sudo apt install build-essential clang cmake pkg-config libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libvulkan1`
 
     cargo run --release
-    ./packaging/build-appimage.sh      # -> dist/kfile-x86_64-alpha.AppImage
+    ./packaging/build-appimage.sh      # -> dist/kfiles-x86_64-alpha.AppImage
 
 GPUI is pinned by git rev in Cargo.toml. The AppImage does not bundle Vulkan/Wayland/X11 libs.
 

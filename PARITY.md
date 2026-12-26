@@ -9,13 +9,13 @@ Status: done / partial / planned. Updated each batch.
 | Grid (icons) layout | done | zoomable, thumbnails |
 | **Columns layout** | done | Miller columns, keyboard Left/Right |
 | Cards, List, Adaptive layouts | done | List (Ctrl+4), Cards (Ctrl+5), Adaptive (Ctrl+6) picks Icons for image-heavy folders and Details otherwise |
-| **Home page** (quick access, drives, tags, recent files) | done | Start page is Computer and shows Drives by default; Quick access and Recent files are optional in Configure kfile |
+| **Home page** (quick access, drives, tags, recent files) | done | Start page is Computer and shows Drives by default; Quick access and Recent files are optional in Configure kfiles |
 | Sidebar (pinned, drives, tags, trash) | done | drag onto entries, pin/unpin |
 | **Status center** (progress, cancel) | done | copy/move report real progress and can be cancelled; other jobs show activity |
 | **Conflict dialog** (replace / keep both / skip) | done | folders are merged on replace |
 | **Command palette** (Ctrl+Shift+P) | done | not yet merged into the address bar ("omnibar") |
 | Omnibar (path + search + commands in one box) | done | path, filter/search, `?` contents, and `>` commands share one bar |
-| Tags (colour tags, tag search, sidebar) | partial | 6 preset tags via `user.xdg.tags`; hidden until enabled in Configure kfile; no tag editor, no AND/OR search |
+| Tags (colour tags, tag search, sidebar) | partial | 6 preset tags via `user.xdg.tags`; hidden until enabled in Configure kfiles; no tag editor, no AND/OR search |
 | Preview / details pane | done | images, PDF, video, audio, archives, Office/EPUB text, other text, and a hex fallback; Space toggles the panel |
 | Properties dialog | done | Resizable tabs: Details first, then General, Permissions and Checksums |
 | Archives: compress / extract | done | ZIP, tar, tar.gz and 7z create; extract via bsdtar/unzip/7z/tar; Ctrl+Shift+E smart extract; double-click browses zip/tar/7z/rar/iso and other common archives read-only |
@@ -24,9 +24,9 @@ Status: done / partial / planned. Updated each batch.
 | Undo | done | rename, move, copy, create, trash |
 | Drag and drop (in, out, between panes) | done | Move/Copy/Link menu like Dolphin |
 | Git integration (branch, status, commit columns) | partial | Branch and dirty count in the status bar; per-file Git column in Details. No commit UI |
-| Folder sizes | done | optional in Configure kfile; calculated in the background |
+| Folder sizes | done | optional in Configure kfiles; calculated in the background |
 | Group by | done | name, date modified, type, size |
-| Rubber-band / checkbox selection | done | drag a box to select; optional checkboxes in Configure kfile |
+| Rubber-band / checkbox selection | done | drag a box to select; optional checkboxes in Configure kfiles |
 | Reopen closed tab | done | Ctrl+Shift+T |
 | System clipboard file copy/paste | done | text/uri-list and GNOME cut/copy on Wayland; X11 needs xclip |
 | Open path from command line | done | folders open, files open their folder and get selected; `file://` URIs work; a second launch reuses the running window |

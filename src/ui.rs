@@ -494,11 +494,11 @@ impl Render for FilesApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings_open = matches!(self.dialog.as_ref(), Some(Dialog::Settings));
         let title = if settings_open {
-            "Settings - kfile Alpha".to_string()
+            "Settings - kfiles Alpha".to_string()
         } else if fsops::is_home_page(&self.pane().path) {
-            format!("{} - kfile Alpha", fsops::start_page_label())
+            format!("{} - kfiles Alpha", fsops::start_page_label())
         } else {
-            format!("{} - kfile Alpha", self.pane().display_path().display())
+            format!("{} - kfiles Alpha", self.pane().display_path().display())
         };
         if title != self.last_title {
             window.set_window_title(&title);

@@ -21,12 +21,13 @@ use zbus::{
 
 use crate::fsops;
 
-const APP_BUS: &str = "org.kfile.kfile";
-const APP_PATH: &str = "/org/kfile/kfile";
+const APP_BUS: &str = "org.kfiles.kfiles";
+const APP_PATH: &str = "/org/kfiles/kfiles";
 const FM_BUS: &str = "org.freedesktop.FileManager1";
 const FM_PATH: &str = "/org/freedesktop/FileManager1";
-const DESKTOP_ID: &str = "kfile.desktop";
-const ICON_SVG: &str = include_str!("../packaging/kfile.svg");
+const DESKTOP_ID: &str = "kfiles.desktop";
+const ICON_SVG: &str = include_str!("../packaging/kfiles.svg");
+const ICON_PNG: &[u8] = include_bytes!("../packaging/kfiles.png");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopRequest {
@@ -48,7 +49,7 @@ struct FileManager1 {
     tx: Sender<DesktopRequest>,
 }
 
-#[interface(name = "org.kfile.kfile")]
+#[interface(name = "org.kfiles.kfiles")]
 impl AppService {
     fn open_paths(&self, uris: Vec<String>) {
         let _ = self.tx.send(DesktopRequest::OpenPaths(uris_to_paths(&uris)));
@@ -86,7 +87,7 @@ pub fn become_primary() -> bool {
     let (tx, rx) = mpsc::channel();
     let _ = REQUESTS.set(Mutex::new(rx));
     thread::Builder::new()
-        .name("kfile-dbus".into())
+        .name("kfiles-dbus".into())
         .spawn(move || run_service(tx))
         .ok();
     let start = Instant::now();
@@ -209,7 +210,7 @@ fn launch_bin() -> PathBuf {
     std::env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("kfile"))
+        .unwrap_or_else(|| PathBuf::from("kfiles"))
 }
 
 fn quote_exec(path: &Path) -> String {
@@ -225,39 +226,42 @@ pub fn desktop_entry_text(exec: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=kfile\n\
+         Name=kfiles\n\
          GenericName=File Manager\n\
-         Comment=Alpha file manager built with Rust and GPUI\n\
+         Comment=Alpha file manager inspired by Files and Dolphin\n\
          Exec={} %U\n\
          TryExec={}\n\
-         Icon=kfile\n\
+         Icon=kfiles\n\
          Terminal=false\n\
          Categories=System;FileManager;\n\
          MimeType=inode/directory;\n\
          StartupNotify=true\n\
-         StartupWMClass=kfile\n",
+         StartupWMClass=kfiles\n",
         quote_exec(exec),
         exec.display()
     )
 }
 
-/// Install a user desktop file so KDE, GNOME and other apps can launch this copy of kfile.
+/// Install a user desktop file so KDE, GNOME and other apps can launch this copy of kfiles.
 pub fn install_desktop_entry() {
     let apps = data_home().join("applications");
     let icons = data_home().join("icons/hicolor/scalable/apps");
+    let pngs = data_home().join("icons/hicolor/256x256/apps");
     let _ = fs::create_dir_all(&apps);
     let _ = fs::create_dir_all(&icons);
+    let _ = fs::create_dir_all(&pngs);
     let exec = launch_bin();
     let _ = fs::write(apps.join(DESKTOP_ID), desktop_entry_text(&exec));
-    let _ = fs::write(icons.join("kfile.svg"), ICON_SVG);
+    let _ = fs::write(icons.join("kfiles.svg"), ICON_SVG);
+    let _ = fs::write(pngs.join("kfiles.png"), ICON_PNG);
     remove_duplicate_launchers(&apps);
     if fsops::has_tool("update-desktop-database") {
         let _ = Command::new("update-desktop-database").arg(&apps).status();
     }
 }
 
-/// AppImage integration can install a second launcher for the same build.
-/// Keep `kfile.desktop` and drop the extra entry.
+/// Older copies and AppImage integration can leave a second launcher named Files or kfile.
+/// Keep `kfiles.desktop` and drop the extras.
 fn remove_duplicate_launchers(apps: &Path) {
     let Ok(entries) = fs::read_dir(apps) else { return };
     for entry in entries.flatten() {
@@ -269,8 +273,13 @@ fn remove_duplicate_launchers(apps: &Path) {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else { continue };
-        let is_kfile = text.lines().any(|line| line == "Name=kfile" || line == "StartupWMClass=kfile");
-        if is_kfile {
+        let ours = text.lines().any(|line| {
+            matches!(
+                line,
+                "Name=kfiles" | "Name=kfile" | "Name=Files" | "StartupWMClass=kfiles" | "StartupWMClass=kfile"
+            )
+        });
+        if ours {
             let _ = fs::remove_file(&path);
         }
     }
@@ -306,7 +315,7 @@ fn mimeapps_default() -> Option<String> {
 }
 
 pub fn is_default_file_manager() -> bool {
-    matches!(current_default_file_manager().as_deref(), Some(DESKTOP_ID | "kfile"))
+    matches!(current_default_file_manager().as_deref(), Some(DESKTOP_ID | "kfiles" | "kfile"))
 }
 
 fn previous_default_path() -> PathBuf {
@@ -438,7 +447,7 @@ pub fn upsert_xbel(raw: &str, href: &str, mime: &str, stamp: &str) -> String {
          \x20     <metadata owner=\"http://freedesktop.org\">\n\
          \x20       <mime:mime-type type=\"{}\"/>\n\
          \x20       <bookmark:applications>\n\
-         \x20         <bookmark:application name=\"kfile\" exec=\"&apos;kfile %u&apos;\" modified=\"{stamp}\" count=\"1\"/>\n\
+         \x20         <bookmark:application name=\"kfiles\" exec=\"&apos;kfiles %u&apos;\" modified=\"{stamp}\" count=\"1\"/>\n\
          \x20       </bookmark:applications>\n\
          \x20     </metadata>\n\
          \x20   </info>\n\
@@ -494,7 +503,7 @@ fn strip_xbel_bookmark(raw: &str, href: &str) -> String {
 }
 
 fn kde_recent_name(path: &Path) -> String {
-    format!("kfile-{:x}.desktop", md5::compute(path.to_string_lossy().as_bytes()))
+    format!("kfiles-{:x}.desktop", md5::compute(path.to_string_lossy().as_bytes()))
 }
 
 /// Record a file in the shared GTK/GNOME recent list and KDE's RecentDocuments.
@@ -515,7 +524,7 @@ pub fn record_shared_recent(path: &Path) {
     let _ = fs::create_dir_all(&recent);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
     let body = format!(
-        "[Desktop Entry]\nEncoding=UTF-8\nName={name}\nType=Link\nURL[$e]={href}\nX-KDE-LastOpenedWith=kfile\n"
+        "[Desktop Entry]\nEncoding=UTF-8\nName={name}\nType=Link\nURL[$e]={href}\nX-KDE-LastOpenedWith=kfiles\n"
     );
     let _ = fs::write(recent.join(kde_recent_name(path)), body);
     let _ = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -633,13 +642,13 @@ mod tests {
     #[test]
     fn mimeapps_default_is_rewritten_in_place() {
         let raw = "[Added Associations]\ntext/plain=foo.desktop;\n\n[Default Applications]\ninode/directory=org.kde.dolphin.desktop\ntext/plain=bar.desktop\n";
-        let next = upsert_mime_default(raw, "kfile.desktop");
-        assert!(next.contains("inode/directory=kfile.desktop"));
+        let next = upsert_mime_default(raw, "kfiles.desktop");
+        assert!(next.contains("inode/directory=kfiles.desktop"));
         assert!(!next.contains("inode/directory=org.kde.dolphin.desktop"));
         assert!(next.contains("text/plain=bar.desktop"));
-        let created = upsert_mime_default("[Added Associations]\n", "kfile.desktop");
+        let created = upsert_mime_default("[Added Associations]\n", "kfiles.desktop");
         assert!(created.contains("[Default Applications]"));
-        assert!(created.contains("inode/directory=kfile.desktop"));
+        assert!(created.contains("inode/directory=kfiles.desktop"));
     }
 
     #[test]
@@ -647,22 +656,24 @@ mod tests {
         let text = desktop_entry_text(Path::new("/home/six/My Apps/Files.AppImage"));
         assert!(text.contains("Exec=\"/home/six/My Apps/Files.AppImage\" %U"));
         assert!(text.contains("MimeType=inode/directory;"));
-        assert!(text.contains("Name=kfile"));
+        assert!(text.contains("Name=kfiles"));
         assert!(text.contains("Categories=System;FileManager;"));
     }
 
     #[test]
-    fn duplicate_kfile_launchers_are_removed() {
-        let dir = std::env::temp_dir().join(format!("kfile-launchers-{}", std::process::id()));
+    fn duplicate_kfiles_launchers_are_removed() {
+        let dir = std::env::temp_dir().join(format!("kfiles-launchers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("kfiles.desktop"), "Name=kfiles\n").unwrap();
         fs::write(dir.join("kfile.desktop"), "Name=kfile\n").unwrap();
-        fs::write(dir.join("kfile-x86_64-alpha.desktop"), "Name=kfile\nStartupWMClass=kfile\n").unwrap();
-        fs::write(dir.join("kfiles.desktop"), "Name=Files\nStartupWMClass=kfiles\n").unwrap();
+        fs::write(dir.join("files-x86_64-ver-1.desktop"), "Name=Files\nStartupWMClass=kfiles\n").unwrap();
+        fs::write(dir.join("dolphin.desktop"), "Name=Dolphin\n").unwrap();
         remove_duplicate_launchers(&dir);
-        assert!(dir.join("kfile.desktop").exists());
-        assert!(!dir.join("kfile-x86_64-alpha.desktop").exists());
         assert!(dir.join("kfiles.desktop").exists());
+        assert!(!dir.join("kfile.desktop").exists());
+        assert!(!dir.join("files-x86_64-ver-1.desktop").exists());
+        assert!(dir.join("dolphin.desktop").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

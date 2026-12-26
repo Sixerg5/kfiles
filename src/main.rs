@@ -212,7 +212,7 @@ fn open_files_window_with(
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            app_id: Some("kfile".into()),
+            app_id: Some("kfiles".into()),
             window_background: background,
             ..Default::default()
         },

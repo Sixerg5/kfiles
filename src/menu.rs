@@ -424,7 +424,7 @@ impl FilesApp {
         v.push(MenuItem::new("Folders Panel", MenuAction::ToggleFoldersPanel).checked(self.cfg.folders_panel).shortcut("F7"));
         v.push(MenuItem::new("Split View", MenuAction::ToggleDual).checked(self.tab().panes.len() > 1).shortcut("F3"));
         v.push(MenuItem::sep());
-        v.push(MenuItem::new("Configure kfile…", MenuAction::Settings).icon("configure").shortcut("Ctrl+,"));
+        v.push(MenuItem::new("Configure kfiles…", MenuAction::Settings).icon("configure").shortcut("Ctrl+,"));
         v
     }
 
@@ -1694,7 +1694,7 @@ impl FilesApp {
                         self.toggle_setting(cx, "s-ct", "Ask before moving to Trash", "", cfg.confirm_trash, |c| c.confirm_trash = !c.confirm_trash),
                         self.toggle_setting(cx, "s-cclose", "Ask before closing several tabs", "Confirm when the window still has more than one tab", cfg.confirm_close_tabs, |c| c.confirm_close_tabs = !c.confirm_close_tabs),
                         self.toggle_setting(cx, "s-crepl", "Ask before replacing a file", "Copy and move offer Replace, Keep both and Skip. Off: the existing file stays and the new copy is renamed.", cfg.confirm_replace, |c| c.confirm_replace = !c.confirm_replace),
-                        self.toggle_setting(cx, "s-rwin", "Remember window size", "Reopen kfile at the last size and position", cfg.remember_window, |c| c.remember_window = !c.remember_window),
+                        self.toggle_setting(cx, "s-rwin", "Remember window size", "Reopen kfiles at the last size and position", cfg.remember_window, |c| c.remember_window = !c.remember_window),
                         self.segment_setting(cx, "s-start", "Open at startup", "Used when session restore is off. Computer is the start page.", &["Computer", "Personal", "Last folder"], match cfg.startup {
                             Startup::Home => 0,
                             Startup::Personal => 1,
@@ -1768,7 +1768,7 @@ impl FilesApp {
                         self.section_label("Integrations"),
                         self.toggle_setting(cx, "s-session", "Restore session", "Reopen the same tabs, split and folders next time. Off until you turn it on.", cfg.restore_session, |c| c.restore_session = !c.restore_session),
                         self.toggle_setting(cx, "s-net", "Network places", "Show Connect to server and saved shares in the sidebar. Off until you turn it on.", cfg.show_network, |c| c.show_network = !c.show_network),
-                        self.toggle_setting(cx, "s-defm", "Use as default file manager", "Open folders from other apps with kfile. Off until you turn it on.", cfg.default_file_manager, |c| c.default_file_manager = !c.default_file_manager),
+                        self.toggle_setting(cx, "s-defm", "Use as default file manager", "Open folders from other apps with kfiles. Off until you turn it on.", cfg.default_file_manager, |c| c.default_file_manager = !c.default_file_manager),
                         self.toggle_setting(cx, "s-git", "Show Git status", "Branch and changed files in the status bar and Details layout", cfg.git_status, |c| c.git_status = !c.git_status),
                         self.tool_setting(cx, "s-term", "Default terminal", "Used by Open Terminal Here", &cfg.preferred_terminal, true),
                         self.tool_setting(cx, "s-edit", "Default text editor", "Used by Open in text editor", &cfg.preferred_editor, false),

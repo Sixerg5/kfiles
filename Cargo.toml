@@ -1,8 +1,8 @@
 [package]
-name = "kfile"
+name = "kfiles"
 version = "0.1.0-alpha"
 edition = "2024"
-description = "kfile, a GPU-rendered file manager for Linux, built with Rust and GPUI"
+description = "kfiles, a file manager for Linux inspired by Files and Dolphin"
 license = "MIT"
 
 [dependencies]
