@@ -2,9 +2,9 @@
 
 **Alpha.** kfile is an early public build. It can still lose data. Keep another copy of anything important, and do not make it your only file manager yet.
 
-kfile is a Files-inspired (files-community/files) file manager for Linux, written in Rust with
-[GPUI](https://github.com/zed-industries/gpui). Not a line-by-line port: Files is C#/WinUI, so this
-reimplements its UX natively and leans on Linux system APIs where Files leans on Windows ones.
+kfile is a file manager for Linux inspired by Files (files-community/files) and Dolphin, written in Rust with
+[GPUI](https://github.com/zed-industries/gpui). It is not a line-by-line port. It reimplements that kind of
+file-manager UX natively and uses Linux system APIs.
 
 License: MIT. See `LICENSE`.
 
