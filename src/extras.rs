@@ -1,4 +1,4 @@
-//! Newer behaviour: thumbnails queue, menu keyboard navigation, drop popup, Open With,
+//! Newer behaviour: thumbnails queue, menu keyboard navigation, drag and drop, Open With,
 //! zoom, type-ahead, folders tree, settings side effects.
 
 use std::{
@@ -9,9 +9,9 @@ use std::{
 
 use gpui::{Context, Modifiers, Pixels, Point, ScrollStrategy, SharedString, point, px};
 
-use crate::app::{FilesApp, plural};
+use crate::app::FilesApp;
 use crate::dbg_log;
-use crate::fsops::{self, Undo};
+use crate::fsops;
 use crate::model::*;
 use crate::theme::Theme;
 
@@ -92,7 +92,13 @@ pub fn palette_commands(cfg: &Config) -> Vec<PaletteCommand> {
         c("Move to Trash", "Del", MenuAction::Trash),
         c("Delete permanently", "Shift+Del", MenuAction::DeletePermanent),
         c("Undo", "Ctrl+Z", MenuAction::Undo),
+        c("Redo", "Ctrl+Shift+Z", MenuAction::Redo),
         c("Select all", "Ctrl+A", MenuAction::SelectAll),
+        c("Select by name", "", MenuAction::SelectByName),
+        c("Show all items", "", MenuAction::FilterType(TypeFilter::All)),
+        c("Show folders only", "", MenuAction::FilterType(TypeFilter::Folders)),
+        c("Show images only", "", MenuAction::FilterType(TypeFilter::Images)),
+        c("Show videos only", "", MenuAction::FilterType(TypeFilter::Videos)),
         c("Copy path", "Ctrl+Shift+C", MenuAction::CopyPath),
         c("Properties", "Alt+Enter", MenuAction::Properties),
         c("Compress to ZIP", "", MenuAction::CompressAs("zip")),
@@ -131,6 +137,9 @@ pub fn palette_commands(cfg: &Config) -> Vec<PaletteCommand> {
         c("Toggle dual pane", "F3", MenuAction::ToggleDual),
         c("Toggle folders panel", "F7", MenuAction::ToggleFoldersPanel),
         c("Show status center", "", MenuAction::StatusCenter),
+        c("Edit tags", "", MenuAction::EditTags),
+        c("Disk usage", "", MenuAction::DiskUsage),
+        c("Set folder icon", "", MenuAction::SetFolderIcon),
         c("Open terminal here", "F4", MenuAction::OpenTerminal),
         c("Zoom in", "Ctrl++", MenuAction::ZoomIn),
         c("Zoom out", "Ctrl+-", MenuAction::ZoomOut),
@@ -369,65 +378,14 @@ impl FilesApp {
 
     // ----- drag and drop -----------------------------------------------------------------------
 
-    /// Dolphin behaviour: Ctrl = copy, Shift = move, otherwise ask with a small menu.
-    pub fn drop_files(&mut self, mut paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    /// A plain drop moves. Hold Ctrl to copy instead.
+    pub fn drop_files(&mut self, mut paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers, cx: &mut Context<Self>) {
         dbg_log!("drop {} item(s) onto {}", paths.len(), dest.display());
         paths.retain(|p| *p != dest);
         if paths.is_empty() {
             return;
         }
-        if mods.control {
-            self.transfer_to(paths, dest, false, cx);
-        } else if mods.shift {
-            self.transfer_to(paths, dest, true, cx);
-        } else {
-            self.pending_drop = Some(PendingDrop { paths, dest });
-            let items = vec![
-                MenuItem::new("Move Here", MenuAction::DropMove).icon("go-jump"),
-                MenuItem::new("Copy Here", MenuAction::DropCopy).icon("edit-copy"),
-                MenuItem::new("Link Here", MenuAction::DropLink).icon("edit-link"),
-                MenuItem::sep(),
-                MenuItem::new("Cancel", MenuAction::Noop).icon("dialog-cancel"),
-            ];
-            self.open_menu(items, pos, cx);
-        }
-    }
-
-    pub fn finish_drop(&mut self, action: &MenuAction, cx: &mut Context<Self>) {
-        let Some(d) = self.pending_drop.take() else { return };
-        match action {
-            MenuAction::DropMove => self.transfer_to(d.paths, d.dest, true, cx),
-            MenuAction::DropCopy => self.transfer_to(d.paths, d.dest, false, cx),
-            MenuAction::DropLink => {
-                let (paths, dest) = (d.paths, d.dest);
-                self.run_task(
-                    "Linking…",
-                    move || {
-                        let mut out = Vec::new();
-                        for p in &paths {
-                            match fsops::link_here(p, &dest) {
-                                Ok(l) => out.push(l),
-                                Err(e) => return (out, Some(e.to_string())),
-                            }
-                        }
-                        (out, None)
-                    },
-                    |this, (out, err), cx| {
-                        if !out.is_empty() {
-                            this.undo.push(Undo::Copied(out.clone()));
-                        }
-                        this.say(match err {
-                            Some(e) => format!("Couldn't create link: {e}"),
-                            None => format!("Created {} link{}", out.len(), plural(out.len())),
-                        });
-                        this.reload_all();
-                        this.changed(cx);
-                    },
-                    cx,
-                );
-            }
-            _ => {}
-        }
+        self.transfer_to(paths, dest, !mods.control, cx);
     }
 
     // ----- open with / split -------------------------------------------------------------------

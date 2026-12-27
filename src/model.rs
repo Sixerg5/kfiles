@@ -10,6 +10,35 @@ use gpui::{
 use crate::fsops::{self, AppInfo, Entry, OpProgress, Props, SortKey};
 use crate::theme::{Theme, ThemeMode};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TypeFilter {
+    #[default]
+    All,
+    Folders,
+    Images,
+    Videos,
+}
+
+impl TypeFilter {
+    pub fn matches(self, e: &Entry) -> bool {
+        match self {
+            TypeFilter::All => true,
+            TypeFilter::Folders => e.is_dir,
+            TypeFilter::Images => e.is_image,
+            TypeFilter::Videos => !e.is_dir && fsops::is_video(&e.path),
+        }
+    }
+
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            TypeFilter::All => None,
+            TypeFilter::Folders => Some("Folders"),
+            TypeFilter::Images => Some("Images"),
+            TypeFilter::Videos => Some("Videos"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Details,
@@ -282,6 +311,8 @@ pub struct Pane {
     /// What is shown: `all` narrowed by `filter`, or search results.
     pub entries: Vec<Entry>,
     pub filter: String,
+    /// Narrows the current folder to folders, images, or videos.
+    pub type_filter: TypeFilter,
     pub selected: BTreeSet<usize>,
     pub anchor: Option<usize>,
     pub cursor: Option<usize>,
@@ -304,6 +335,7 @@ impl Pane {
             all: Vec::new(),
             entries: Vec::new(),
             filter: String::new(),
+            type_filter: TypeFilter::All,
             selected: BTreeSet::new(),
             anchor: None,
             cursor: None,
@@ -398,11 +430,12 @@ impl Pane {
     /// Recomputes `entries` from `all` and the quick filter (not used while showing search results).
     pub fn rebuild(&mut self, o: &ViewOpts) {
         let q = self.filter.to_lowercase();
-        self.entries = if q.is_empty() {
-            self.all.clone()
-        } else {
-            self.all.iter().filter(|e| e.lname.contains(&q)).cloned().collect()
-        };
+        self.entries = self
+            .all
+            .iter()
+            .filter(|e| self.type_filter.matches(e) && (q.is_empty() || e.lname.contains(&q)))
+            .cloned()
+            .collect();
         self.selected.retain(|i| *i < self.entries.len());
         if self.cursor.is_some_and(|i| i >= self.entries.len()) {
             self.cursor = None;
@@ -519,6 +552,8 @@ pub enum Edit {
     Address,
     Palette,
     BulkPattern,
+    TagName,
+    SelectPattern,
 }
 
 #[derive(Clone)]
@@ -552,7 +587,6 @@ pub enum MenuAction {
     MountIso,
     MakeExecutable,
     OpenLinkTarget,
-    CalcSize,
     InvertSelection,
     ShareBluetooth,
     ShareEmail,
@@ -563,7 +597,11 @@ pub enum MenuAction {
     Extract,
     OpenRemote(String),
     UnpinRemote(String),
-    Tag(&'static str),
+    Tag(String),
+    EditTags,
+    DiskUsage,
+    SetFolderIcon,
+    ClearFolderIcon,
     Restore,
     EmptyTrash,
     SortBy(SortKey),
@@ -579,7 +617,10 @@ pub enum MenuAction {
     ToggleHidden,
     Refresh,
     Undo,
+    Redo,
     SelectAll,
+    SelectByName,
+    FilterType(TypeFilter),
     Settings,
     GoBack,
     GoForward,
@@ -611,9 +652,6 @@ pub enum MenuAction {
     MountDevice(String),
     UnmountDevice(String),
     EjectDevice(String),
-    DropMove,
-    DropCopy,
-    DropLink,
     Noop,
 }
 
@@ -704,7 +742,7 @@ pub enum Dialog {
         sha256: Option<String>,
         sha512: Option<String>,
         hash_busy: Vec<String>,
-        media: Option<Vec<(String, String)>>,
+        media: Option<crate::fsops::MediaDetails>,
         verify: String,
         pick_app: bool,
     },
@@ -725,6 +763,9 @@ pub enum Dialog {
     },
     Settings,
     Info { title: String, rows: Vec<(String, String)>, body: String },
+    Tags,
+    DiskUsage { path: PathBuf, rows: Option<Vec<(String, u64)>> },
+    SelectPattern { pattern: String },
 }
 
 #[derive(Clone, Copy)]
@@ -752,11 +793,6 @@ pub struct PaletteCommand {
     pub label: SharedString,
     pub shortcut: &'static str,
     pub action: MenuAction,
-}
-
-pub struct PendingDrop {
-    pub paths: Vec<PathBuf>,
-    pub dest: PathBuf,
 }
 
 pub struct PreviewData {
@@ -793,6 +829,28 @@ impl Render for DragFiles {
                 .shadow_md()
                 .child(self.label.clone()),
         )
+    }
+}
+
+/// A Places entry being dragged to a new position in the sidebar.
+#[derive(Clone)]
+pub struct PinDrag {
+    pub path: PathBuf,
+    pub label: SharedString,
+    pub theme: Theme,
+}
+
+impl Render for PinDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(self.theme.accent))
+            .text_color(rgb(0x101010))
+            .text_sm()
+            .shadow_md()
+            .child(self.label.clone())
     }
 }
 
@@ -893,7 +951,8 @@ pub struct Config {
     pub menu_mount: bool,
     pub menu_exec: bool,
     pub menu_copy_uri: bool,
-    pub menu_calc_size: bool,
+    /// Extra tag names beyond the six colour presets.
+    pub custom_tags: Vec<String>,
     pub folder_previews: bool,
     pub folder_counts: bool,
     pub dblclick_up: bool,
@@ -931,6 +990,15 @@ pub struct Config {
     pub win_y: Option<i32>,
     pub win_w: Option<u32>,
     pub win_h: Option<u32>,
+    /// Last Properties window size. Zero means the default.
+    pub props_w: u32,
+    pub props_h: u32,
+    /// Details column widths in pixels.
+    pub col_size: u32,
+    pub col_date: u32,
+    pub col_kind: u32,
+    /// Folders opened recently, newest first.
+    pub recent_dirs: Vec<PathBuf>,
     pub network_places: Vec<String>,
     pub session: Vec<SessionTab>,
     pub session_active: usize,
@@ -1050,7 +1118,7 @@ impl Config {
             menu_mount: false,
             menu_exec: false,
             menu_copy_uri: false,
-            menu_calc_size: true,
+            custom_tags: Vec::new(),
             folder_previews: true,
             folder_counts: false,
             dblclick_up: false,
@@ -1077,6 +1145,12 @@ impl Config {
             win_y: None,
             win_w: None,
             win_h: None,
+            props_w: 920,
+            props_h: 760,
+            col_size: 80,
+            col_date: 150,
+            col_kind: 110,
+            recent_dirs: Vec::new(),
             network_places: Vec::new(),
             session: Vec::new(),
             session_active: 0,
@@ -1234,7 +1308,6 @@ impl Config {
                 "menu_mount" => cfg.menu_mount = on,
                 "menu_exec" => cfg.menu_exec = on,
                 "menu_copy_uri" => cfg.menu_copy_uri = on,
-                "menu_calc_size" => cfg.menu_calc_size = on,
                 "folder_previews" => cfg.folder_previews = on,
                 "folder_counts" => cfg.folder_counts = on,
                 "dblclick_up" => cfg.dblclick_up = on,
@@ -1263,9 +1336,26 @@ impl Config {
                 "win_y" => cfg.win_y = v.parse().ok(),
                 "win_w" => cfg.win_w = v.parse().ok(),
                 "win_h" => cfg.win_h = v.parse().ok(),
+                "props_w" => cfg.props_w = v.parse().unwrap_or(920).clamp(420, 4000),
+                "props_h" => cfg.props_h = v.parse().unwrap_or(760).clamp(360, 3000),
+                "col_size" => cfg.col_size = v.parse().unwrap_or(80).clamp(56, 240),
+                "col_date" => cfg.col_date = v.parse().unwrap_or(150).clamp(90, 280),
+                "col_kind" => cfg.col_kind = v.parse().unwrap_or(110).clamp(70, 240),
+                "recent_dir" => {
+                    let p = PathBuf::from(v);
+                    if p.is_dir() && !cfg.recent_dirs.contains(&p) && cfg.recent_dirs.len() < 12 {
+                        cfg.recent_dirs.push(p);
+                    }
+                }
                 "net" => {
                     if fsops::is_remote_uri(v) && !cfg.network_places.iter().any(|u| u == v) {
                         cfg.network_places.push(v.to_string());
+                    }
+                }
+                "custom_tag" => {
+                    let name = v.trim();
+                    if fsops::valid_tag_name(name) && !cfg.custom_tags.iter().any(|t| t.eq_ignore_ascii_case(name)) {
+                        cfg.custom_tags.push(name.to_string());
                     }
                 }
                 "sactive" => cfg.session_active = v.parse().unwrap_or(0),
@@ -1432,7 +1522,7 @@ impl Config {
             }
         }
         s.push_str(&format!(
-            "menu_duplicate={}\nmenu_run={}\nmenu_mount={}\nmenu_exec={}\nmenu_copy_uri={}\nmenu_calc_size={}\n\
+            "menu_duplicate={}\nmenu_run={}\nmenu_mount={}\nmenu_exec={}\nmenu_copy_uri={}\n\
              folder_previews={}\nfolder_counts={}\ndblclick_up={}\nconfirm_close_tabs={}\nremember_window={}\n\
              show_places={}\nshow_devices={}\nshow_trash={}\nsearch_everywhere_default={}\n\
              show_command_bar={}\nhide_single_tab={}\naddress_breadcrumbs={}\nsidebar_width={}\n\
@@ -1444,7 +1534,6 @@ impl Config {
             b(self.menu_mount),
             b(self.menu_exec),
             b(self.menu_copy_uri),
-            b(self.menu_calc_size),
             b(self.folder_previews),
             b(self.folder_counts),
             b(self.dblclick_up),
@@ -1470,6 +1559,16 @@ impl Config {
         ));
         if let (Some(x), Some(y), Some(w), Some(h)) = (self.win_x, self.win_y, self.win_w, self.win_h) {
             s.push_str(&format!("win_x={x}\nwin_y={y}\nwin_w={w}\nwin_h={h}\n"));
+        }
+        s.push_str(&format!(
+            "props_w={}\nprops_h={}\ncol_size={}\ncol_date={}\ncol_kind={}\n",
+            self.props_w, self.props_h, self.col_size, self.col_date, self.col_kind
+        ));
+        for dir in &self.recent_dirs {
+            s.push_str(&format!("recent_dir={}\n", dir.display()));
+        }
+        for tag in &self.custom_tags {
+            s.push_str(&format!("custom_tag={tag}\n"));
         }
         let dir = fsops::config_dir();
         let _ = fs::create_dir_all(&dir);
@@ -1588,7 +1687,7 @@ mod tests {
         assert!(!cfg.restore_session);
         assert!(!cfg.show_network);
         assert!(!cfg.default_file_manager);
-        assert!(cfg.menu_duplicate && cfg.menu_calc_size);
+        assert!(cfg.menu_duplicate);
         assert!(!cfg.menu_run && !cfg.menu_mount && !cfg.menu_exec && !cfg.menu_copy_uri);
         assert!(cfg.folder_previews && cfg.show_places && cfg.show_devices && cfg.show_trash);
         assert!(!cfg.folder_counts && !cfg.dblclick_up && !cfg.confirm_close_tabs);

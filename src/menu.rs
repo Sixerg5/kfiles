@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::app::{FilesApp, plural};
-use crate::fsops::{self, Conflict, SortKey, TAG_PRESETS};
+use crate::fsops::{self, Conflict, SortKey};
 use crate::model::*;
 use crate::theme::{Theme, ThemeMode, mix, on_accent, wash};
 
@@ -25,6 +25,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Trash", "Delete"),
     ("Delete permanently", "Shift+Delete"),
     ("Undo", "Ctrl+Z"),
+    ("Redo", "Ctrl+Shift+Z"),
     ("Select all", "Ctrl+A"),
     ("Properties", "Alt+Enter"),
     ("Go back / forward / up", "Alt+Left / Right / Up"),
@@ -270,9 +271,6 @@ impl FilesApp {
         if self.cfg.menu_exec && sel.iter().any(|e| e.path.is_file() && !fsops::is_executable(&e.path)) {
             v.push(MenuItem::new("Make Executable", MenuAction::MakeExecutable).icon("application-x-executable"));
         }
-        if self.cfg.menu_calc_size && sel.iter().any(|e| e.is_dir) {
-            v.push(MenuItem::new("Calculate Size", MenuAction::CalcSize).icon("view-statistics"));
-        }
         if sel.len() == 2 && !pane.in_archive() {
             if let Some(cmp) = fsops::first_tool(&["meld", "kompare", "kdiff3"]) {
                 let name = match cmp {
@@ -296,13 +294,17 @@ impl FilesApp {
             v.push(MenuItem::new("Copy as URI", MenuAction::CopyUri).icon("edit-copy"));
         }
         if self.cfg.tags {
-            let tags = TAG_PRESETS
-                .iter()
-                .map(|(name, color)| {
-                    let all = !sel.is_empty() && sel.iter().all(|e| e.tags.iter().any(|t| t.eq_ignore_ascii_case(name)));
-                    MenuItem::new(*name, MenuAction::Tag(name)).checked(all).color(*color)
+            let mut tags: Vec<MenuItem> = self
+                .all_tag_names()
+                .into_iter()
+                .map(|name| {
+                    let all = !sel.is_empty() && sel.iter().all(|e| e.tags.iter().any(|t| t.eq_ignore_ascii_case(&name)));
+                    let color = fsops::tag_color(&name);
+                    MenuItem::new(name.clone(), MenuAction::Tag(name)).checked(all).color(color)
                 })
                 .collect();
+            tags.push(MenuItem::sep());
+            tags.push(MenuItem::new("Edit Tags…", MenuAction::EditTags).icon("tag"));
             v.push(MenuItem::submenu("Assign Tags", tags).icon("tag"));
         }
         if single_dir {
@@ -311,6 +313,10 @@ impl FilesApp {
                 v.push(MenuItem::new("Remove from Places", MenuAction::Unpin(p)).icon("bookmark-remove"));
             } else {
                 v.push(MenuItem::new("Add to Places", MenuAction::Pin(p)).icon("bookmark-new"));
+            }
+            if !pane.in_archive() {
+                v.push(MenuItem::new("Set Icon…", MenuAction::SetFolderIcon).icon("folder"));
+                v.push(MenuItem::new("Reset Icon", MenuAction::ClearFolderIcon).icon("edit-clear"));
             }
         }
         v.push(MenuItem::sep());
@@ -329,10 +335,12 @@ impl FilesApp {
             v.push(MenuItem::sep());
             v.push(MenuItem::new("Paste", MenuAction::Paste).icon("edit-paste").shortcut("Ctrl+V"));
             v.push(MenuItem::new("Undo", MenuAction::Undo).icon("edit-undo").shortcut("Ctrl+Z").enabled(!self.undo.is_empty()));
+            v.push(MenuItem::new("Redo", MenuAction::Redo).icon("edit-redo").shortcut("Ctrl+Shift+Z").enabled(!self.redo.is_empty()));
             v.push(MenuItem::sep());
         }
         v.push(MenuItem::submenu("Sort By", self.sort_menu_items()).icon("view-sort"));
         v.push(MenuItem::submenu("View Mode", self.view_mode_items()).icon("view-list-icons"));
+        v.push(MenuItem::submenu("Filter", self.filter_menu_items()).icon("view-filter"));
         v.push(MenuItem::new("Show Hidden Files", MenuAction::ToggleHidden).shortcut("Ctrl+H").checked(self.cfg.show_hidden));
         v.push(MenuItem::sep());
         if self.cfg.menu_terminal {
@@ -340,8 +348,12 @@ impl FilesApp {
             v.push(app_item("Open Terminal Here", MenuAction::OpenTerminal, term, "utilities-terminal").shortcut("F4"));
         }
         v.push(MenuItem::new("Select All", MenuAction::SelectAll).icon("edit-select-all").shortcut("Ctrl+A"));
+        v.push(MenuItem::new("Select by Name…", MenuAction::SelectByName).icon("edit-select-all"));
         v.push(MenuItem::new("Invert Selection", MenuAction::InvertSelection).icon("edit-select-invert"));
         v.push(MenuItem::new("Refresh", MenuAction::Refresh).icon("view-refresh").shortcut("F5"));
+        if !pane.in_archive() && !fsops::is_home_page(&pane.path) {
+            v.push(MenuItem::new("Disk Usage", MenuAction::DiskUsage).icon("drive-harddisk"));
+        }
         if self.cfg.show_network {
             if let Some(uri) = fsops::remote_uri_for(&pane.path) {
                 if self.cfg.network_places.iter().any(|u| u == &uri) {
@@ -416,9 +428,20 @@ impl FilesApp {
         ]
     }
 
+    fn filter_menu_items(&self) -> Vec<MenuItem> {
+        let current = self.pane().type_filter;
+        vec![
+            MenuItem::new("All items", MenuAction::FilterType(TypeFilter::All)).checked(current == TypeFilter::All),
+            MenuItem::new("Folders", MenuAction::FilterType(TypeFilter::Folders)).checked(current == TypeFilter::Folders),
+            MenuItem::new("Images", MenuAction::FilterType(TypeFilter::Images)).checked(current == TypeFilter::Images),
+            MenuItem::new("Videos", MenuAction::FilterType(TypeFilter::Videos)).checked(current == TypeFilter::Videos),
+        ]
+    }
+
     pub fn view_menu_items(&self) -> Vec<MenuItem> {
         let mut v = self.view_mode_items();
         v.push(MenuItem::sep());
+        v.push(MenuItem::submenu("Filter", self.filter_menu_items()).icon("view-filter"));
         v.push(MenuItem::new("Show Hidden Files", MenuAction::ToggleHidden).checked(self.cfg.show_hidden).shortcut("Ctrl+H"));
         v.push(MenuItem::new("Information Panel", MenuAction::TogglePreview).checked(self.cfg.preview).shortcut("F11"));
         v.push(MenuItem::new("Folders Panel", MenuAction::ToggleFoldersPanel).checked(self.cfg.folders_panel).shortcut("F7"));
@@ -479,7 +502,6 @@ impl FilesApp {
             MenuAction::PasteInto(p) => self.paste_into(p, cx),
             MenuAction::ExtractTo => self.pick_folder(cx),
             MenuAction::MakeExecutable => self.make_selected_executable(cx),
-            MenuAction::CalcSize => self.calculate_selected_size(cx),
             MenuAction::InvertSelection => self.invert_selection(cx),
             MenuAction::ShareBluetooth => self.share_bluetooth(cx),
             MenuAction::ShareEmail => self.share_email(cx),
@@ -516,7 +538,11 @@ impl FilesApp {
             }
             MenuAction::UnpinRemote(uri) => self.forget_network_place(&uri, cx),
             MenuAction::Extract => self.extract_selected(cx),
-            MenuAction::Tag(t) => self.toggle_tag(t, cx),
+            MenuAction::Tag(t) => self.toggle_tag(&t, cx),
+            MenuAction::EditTags => self.open_tag_editor(cx),
+            MenuAction::DiskUsage => self.open_disk_usage(cx),
+            MenuAction::SetFolderIcon => self.set_folder_icon(cx),
+            MenuAction::ClearFolderIcon => self.clear_folder_icon(cx),
             MenuAction::Restore => self.restore_selected(cx),
             MenuAction::EmptyTrash => self.empty_trash(cx),
             MenuAction::SortBy(k) => {
@@ -555,7 +581,10 @@ impl FilesApp {
             MenuAction::ToggleHidden => self.toggle_hidden(cx),
             MenuAction::Refresh => self.refresh(cx),
             MenuAction::Undo => self.undo(cx),
+            MenuAction::Redo => self.redo(cx),
             MenuAction::SelectAll => self.select_all(cx),
+            MenuAction::SelectByName => self.open_select_pattern(cx),
+            MenuAction::FilterType(filter) => self.set_type_filter(filter, cx),
             MenuAction::GoBack => self.go_back(cx),
             MenuAction::GoForward => self.go_forward(cx),
             MenuAction::GoUp => self.go_up(cx),
@@ -597,7 +626,6 @@ impl FilesApp {
                 };
                 cx.notify();
             }
-            a @ (MenuAction::DropMove | MenuAction::DropCopy | MenuAction::DropLink) => self.finish_drop(&a, cx),
             MenuAction::Noop => cx.notify(),
         }
     }
@@ -993,7 +1021,7 @@ impl FilesApp {
         };
 
         let mut tabs = div().flex().flex_row().gap_1().flex_none();
-        for (i, label) in [(0u8, "Details"), (1, "General"), (2, "Permissions"), (3, "Checksums")] {
+        for (i, label) in [(0u8, "General"), (1, "Permissions"), (2, "Details"), (3, "Checksums")] {
             if i == 3 && (!single_file || !self.cfg.menu_checksums) {
                 continue;
             }
@@ -1022,7 +1050,7 @@ impl FilesApp {
 
         let mut body = div().id("props-body").flex().flex_col().gap_2().flex_1().min_h(px(0.)).overflow_y_scroll().pr_1();
         match tab {
-            1 => {
+            0 => {
                 if let Some(p) = &path {
                     let icon = fsops::icon_for_path(p);
                     body = body.child(
@@ -1104,7 +1132,7 @@ impl FilesApp {
                     }
                 }
             }
-            2 => {
+            1 => {
                 if count != 1 {
                     body = body.child(div().text_color(rgb(t.dim)).child("Select one item to change permissions."));
                 } else {
@@ -1176,11 +1204,19 @@ impl FilesApp {
                     None if single_file && fsops::has_tool("mediainfo") => {
                         body = prop_line(body, t, "Media", "Reading…".into());
                     }
-                    Some(rows) if rows.is_empty() && single_file => {
+                    Some(details) if details.rows.is_empty() && details.sections.is_empty() && single_file => {
                         body = body.child(div().pt_2().text_color(rgb(t.dim)).child("No media details for this file."));
                     }
-                    Some(rows) => {
-                        for (k, v) in rows {
+                    Some(details) if details.has_video() => {
+                        for (title, rows) in details.sections {
+                            body = body.child(div().pt_2().child(SharedString::from(title)));
+                            for (k, v) in rows {
+                                body = prop_detail(body, t, k, v);
+                            }
+                        }
+                    }
+                    Some(details) => {
+                        for (k, v) in details.rows {
                             body = prop_line(body, t, detail_label(&k), detail_value(&k, &v));
                         }
                     }
@@ -1194,8 +1230,8 @@ impl FilesApp {
             .child(body)
             .child(
                 div().flex().flex_row().justify_end().child(dialog_button(t, "dlg-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
+                    this.finish_props_resize();
                     this.dialog = None;
-                    this.props_resize = None;
                     cx.notify();
                 }))),
             )
@@ -1203,7 +1239,7 @@ impl FilesApp {
                 this.drag_props_resize(f32::from(ev.position.x), f32::from(ev.position.y), cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.props_resize = None;
+                this.finish_props_resize();
                 cx.notify();
             }))
             .child(
@@ -1631,6 +1667,170 @@ impl FilesApp {
                     })),
                 ))
             }
+            Dialog::Tags => {
+                let editing = matches!(self.edit, Some(Edit::TagName));
+                let draft = if editing { self.edit_buf.text.clone() } else { String::new() };
+                let mut c = card
+                    .child(div().text_lg().child("Tags"))
+                    .child(div().text_color(rgb(t.dim)).child("Custom tags are stored with the colour presets and written to the same Dolphin tag field."))
+                    .child(
+                        div()
+                            .id("tag-name")
+                            .mt_2()
+                            .px_2()
+                            .h(px(32.))
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(t.accent))
+                            .bg(rgb(t.surface))
+                            .cursor_text()
+                            .child(if draft.is_empty() { "New tag name".to_string() } else { draft })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let text = this.edit_buf.text.clone();
+                                this.start_edit(Edit::TagName, text, cx);
+                            })),
+                    );
+                for (i, name) in this_custom_tags(self).into_iter().enumerate() {
+                    let remove = name.clone();
+                    c = c.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(rgb(fsops::tag_color(&name))))
+                            .child(div().flex_1().child(SharedString::from(name)))
+                            .child(
+                                div()
+                                    .id(("tag-del", i))
+                                    .px_2()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_color(rgb(t.dim))
+                                    .hover(|s| s.bg(rgb(t.hover)))
+                                    .child("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_custom_tag(&remove, cx);
+                                    })),
+                            ),
+                    );
+                }
+                c.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(dialog_button(t, "tag-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            this.edit = None;
+                            cx.notify();
+                        })))
+                        .child(dialog_button(t, "tag-add", "Add", false).on_click(cx.listener(|this, _, _, cx| {
+                            let name = this.edit_buf.text.clone();
+                            this.add_custom_tag(&name, cx);
+                        }))),
+                )
+            }
+            Dialog::DiskUsage { path, rows } => {
+                let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+                let mut c = card
+                    .w(px(560.))
+                    .child(div().text_lg().child(SharedString::from(format!("Disk usage of {title}"))));
+                match rows {
+                    None => {
+                        c = c.child(div().text_color(rgb(t.dim)).child("Calculating…"));
+                    }
+                    Some(rows) if rows.is_empty() => {
+                        c = c.child(div().text_color(rgb(t.dim)).child("This folder is empty."));
+                    }
+                    Some(rows) => {
+                        let total: u64 = rows.iter().map(|(_, size)| *size).sum();
+                        let max = rows.first().map(|(_, size)| *size).unwrap_or(1).max(1);
+                        c = c.child(div().text_color(rgb(t.dim)).child(format!("{} in {} item{}", fsops::format_size(total), rows.len(), plural(rows.len()))));
+                        let mut list = div().id("usage-list").flex().flex_col().gap_2().max_h(px(420.)).overflow_y_scroll();
+                        for (name, size) in rows.iter().take(40) {
+                            let frac = (*size as f32 / max as f32).clamp(0.02, 1.0);
+                            list = list.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_2()
+                                            .child(div().flex_1().truncate().child(SharedString::from(name.clone())))
+                                            .child(div().text_color(rgb(t.dim)).child(fsops::format_size(*size))),
+                                    )
+                                    .child(
+                                        div().h(px(4.)).rounded_full().bg(rgb(t.border)).child(
+                                            div().h_full().rounded_full().bg(rgb(t.accent)).w(relative(frac)),
+                                        ),
+                                    ),
+                            );
+                        }
+                        c = c.child(list);
+                    }
+                }
+                c.child(div().flex().flex_row().justify_end().child(
+                    dialog_button(t, "usage-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
+                        this.dialog = None;
+                        cx.notify();
+                    })),
+                ))
+            }
+            Dialog::SelectPattern { pattern } => {
+                let editing = matches!(self.edit, Some(Edit::SelectPattern));
+                card.w(px(420.))
+                    .child(div().text_lg().child("Select by Name"))
+                    .child(div().text_color(rgb(t.dim)).child("Use * and ? as wildcards, or type part of a name."))
+                    .child(
+                        div()
+                            .id("select-pattern")
+                            .mt_2()
+                            .px_2()
+                            .h(px(32.))
+                            .flex()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(t.accent))
+                            .bg(rgb(t.surface))
+                            .cursor_text()
+                            .child(if editing { self.edit_buf.text.clone() } else { pattern.clone() })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let p = match &this.dialog {
+                                    Some(Dialog::SelectPattern { pattern }) => pattern.clone(),
+                                    _ => "*.".into(),
+                                };
+                                this.start_edit(Edit::SelectPattern, p, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(t, "select-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                this.edit = None;
+                                cx.notify();
+                            })))
+                            .child(dialog_button(t, "select-ok", "Select", true).on_click(cx.listener(|this, _, _, cx| {
+                                if matches!(this.edit, Some(Edit::SelectPattern)) {
+                                    if let Some(Dialog::SelectPattern { pattern }) = &mut this.dialog {
+                                        *pattern = this.edit_buf.text.trim().to_string();
+                                    }
+                                }
+                                this.apply_select_pattern(cx);
+                            }))),
+                    )
+            }
             Dialog::Settings => card,
         };
 
@@ -1758,7 +1958,6 @@ impl FilesApp {
                         self.toggle_setting(cx, "s-mdel", "Delete permanently", "Menu, Shift+Delete, and the command palette", cfg.menu_delete, |c| c.menu_delete = !c.menu_delete),
                         self.toggle_setting(cx, "s-mhex", "Hex dump", "Inspect the first bytes of a file", cfg.menu_hex, |c| c.menu_hex = !c.menu_hex),
                         self.toggle_setting(cx, "s-mdup", "Duplicate", "", cfg.menu_duplicate, |c| c.menu_duplicate = !c.menu_duplicate),
-                        self.toggle_setting(cx, "s-msize", "Calculate Size", "Count the bytes inside a folder", cfg.menu_calc_size, |c| c.menu_calc_size = !c.menu_calc_size),
                         self.toggle_setting(cx, "s-mrun", "Run", "AppImages, desktop files, scripts and executables. Off until you turn it on.", cfg.menu_run, |c| c.menu_run = !c.menu_run),
                         self.toggle_setting(cx, "s-mmount", "Mount ISO", "Mount disc images from the right-click menu. Off until you turn it on.", cfg.menu_mount, |c| c.menu_mount = !c.menu_mount),
                         self.toggle_setting(cx, "s-mexec", "Make Executable", "Adds the execute bit. Off until you turn it on.", cfg.menu_exec, |c| c.menu_exec = !c.menu_exec),
@@ -1923,14 +2122,27 @@ impl FilesApp {
     }
 }
 
+fn this_custom_tags(app: &FilesApp) -> Vec<String> {
+    app.cfg.custom_tags.clone()
+}
+
 fn prop_line(body: Stateful<Div>, t: Theme, label: impl Into<SharedString>, value: String) -> Stateful<Div> {
+    prop_pair(body, t, label, value, 120.)
+}
+
+/// Full MediaInfo labels are longer than the short Details names.
+fn prop_detail(body: Stateful<Div>, t: Theme, label: impl Into<SharedString>, value: String) -> Stateful<Div> {
+    prop_pair(body, t, label, value, 250.)
+}
+
+fn prop_pair(body: Stateful<Div>, t: Theme, label: impl Into<SharedString>, value: String, label_w: f32) -> Stateful<Div> {
     body.child(
         div()
             .flex()
             .flex_row()
             .gap_3()
-            .child(div().w(px(120.)).flex_none().text_color(rgb(t.dim)).child(label.into()))
-            .child(div().flex_1().child(SharedString::from(value))),
+            .child(div().w(px(label_w)).flex_none().text_color(rgb(t.dim)).child(label.into()))
+            .child(div().flex_1().min_w(px(0.)).child(SharedString::from(value))),
     )
 }
 

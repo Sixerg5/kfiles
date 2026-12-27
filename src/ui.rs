@@ -19,7 +19,7 @@ use gpui::{
 use crate::app::{FilesApp, plural};
 use crate::dbg_log;
 use crate::extras::MenuKey;
-use crate::fsops::{self, Entry, SortKey, TAG_PRESETS};
+use crate::fsops::{self, Entry, SortKey};
 use crate::menu::icon_named;
 use crate::model::*;
 use crate::textedit::TextBuf;
@@ -272,6 +272,9 @@ struct RowCtx {
     checkboxes: bool,
     show_git: bool,
     git: Option<SharedString>,
+    col_size: f32,
+    col_date: f32,
+    col_kind: f32,
     grid_sizes: bool,
 }
 
@@ -388,10 +391,10 @@ fn wire_entry(mut el: Stateful<Div>, ix: usize, e: &Entry, c: &RowCtx, cx: &mut 
         el = el
             .drag_over::<DragFiles>(move |s, _, _, _| s.bg(rgb(accent_bg)))
             .on_drop(cx.listener(move |this, d: &DragFiles, window, cx| {
-                this.drop_files((*d.paths).clone(), t1.clone(), window.modifiers(), window.mouse_position(), cx);
+                this.drop_files((*d.paths).clone(), t1.clone(), window.modifiers(), cx);
             }))
             .on_drop(cx.listener(move |this, ext: &ExternalPaths, window, cx| {
-                this.drop_files(ext.0.to_vec(), t2.clone(), window.modifiers(), window.mouse_position(), cx);
+                this.drop_files(ext.0.to_vec(), t2.clone(), window.modifiers(), cx);
             }));
     }
     el
@@ -449,6 +452,7 @@ fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
     .on_action(cx.listener(|this, _: &NewFolder, _, cx| this.new_item(NewKind::Folder, cx)))
     .on_action(cx.listener(|this, _: &NewFile, _, cx| this.new_item(NewKind::File, cx)))
     .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
+    .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
     .on_action(cx.listener(|this, _: &Properties, _, cx| this.open_properties(cx)))
     .on_action(cx.listener(|this, _: &FocusAddress, _, cx| {
         let p = if fsops::is_home_page(&this.pane().path) { String::new() } else { this.pane().display_path().display().to_string() };
@@ -567,6 +571,7 @@ impl Render for FilesApp {
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(cx);
         let palette = self.render_palette(cx);
+        let recent_dirs = self.render_recent_dirs(cx);
         let center = self.render_status_center(cx);
 
         let mut pane_row = div().flex().flex_row().flex_1().overflow_hidden();
@@ -600,10 +605,12 @@ impl Render for FilesApp {
                     this.band_move(f32::from(ev.position.x), f32::from(ev.position.y), cx);
                 }
                 this.drag_props_resize(f32::from(ev.position.x), f32::from(ev.position.y), cx);
+                this.drag_col(f32::from(ev.position.x), cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                 this.sb_drag = None;
-                this.props_resize = None;
+                this.finish_props_resize();
+                this.finish_col_drag();
                 if this.band.is_some() {
                     this.band_end(cx);
                 }
@@ -648,6 +655,7 @@ impl Render for FilesApp {
             .children(center)
             .children(menu)
             .children(dialog)
+            .children(recent_dirs)
             .children(palette)
     }
 }
@@ -859,9 +867,19 @@ impl FilesApp {
                         this.start_edit(Edit::Address, p, cx);
                     })),
             );
-            if !self.pane().filter.is_empty() {
+            if !self.pane().filter.is_empty() || self.pane().type_filter != TypeFilter::All {
+                let mut label = String::new();
+                if let Some(kind) = self.pane().type_filter.label() {
+                    label.push_str(kind);
+                }
+                if !self.pane().filter.is_empty() {
+                    if !label.is_empty() {
+                        label.push_str(" · ");
+                    }
+                    label.push_str(&self.pane().filter);
+                }
                 path_bar = path_bar.child(
-                    div().flex_none().px_2().text_color(rgb(t.dim)).child(format!("Filter: {}", self.pane().filter)),
+                    div().flex_none().px_2().text_color(rgb(t.dim)).child(format!("Filter: {label}")),
                 );
             }
             path_bar = path_bar.child(
@@ -929,6 +947,8 @@ impl FilesApp {
                     );
                 }
                 prev = Some(path.clone());
+                let crumb_path = path.clone();
+                let tab_path = path.clone();
                 path_bar = path_bar.child(
                     div()
                         .id(("crumb", ix))
@@ -939,12 +959,30 @@ impl FilesApp {
                         .text_color(rgb(if current { t.text } else { t.dim }))
                         .hover(|s| s.bg(rgb(t.hover)))
                         .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_crumb(path.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_crumb(crumb_path.clone(), cx)))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.cfg.middle_click_tab {
+                                    this.new_tab_at(tab_path.clone(), cx);
+                                }
+                            }),
+                        ),
                 );
             }
-            if !self.pane().filter.is_empty() {
+            if !self.pane().filter.is_empty() || self.pane().type_filter != TypeFilter::All {
+                let mut label = String::new();
+                if let Some(kind) = self.pane().type_filter.label() {
+                    label.push_str(kind);
+                }
+                if !self.pane().filter.is_empty() {
+                    if !label.is_empty() {
+                        label.push_str(" · ");
+                    }
+                    label.push_str(&self.pane().filter);
+                }
                 path_bar = path_bar.child(
-                    div().flex_none().px_2().text_color(rgb(t.dim)).child(format!("Filter: {}", self.pane().filter)),
+                    div().flex_none().px_2().text_color(rgb(t.dim)).child(format!("Filter: {label}")),
                 );
             }
             // Clicking the empty part of the bar switches to the omnibar.
@@ -1154,7 +1192,7 @@ impl FilesApp {
             col = col.child(
                 row(("pin", i), path == current)
                     .child(icon_el(&icon, true, 20., &t))
-                    .child(div().flex_1().truncate().child(name))
+                    .child(div().flex_1().truncate().child(name.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.navigate(p1.clone(), cx);
                         window.focus(&this.focus, cx);
@@ -1168,10 +1206,18 @@ impl FilesApp {
                     )
                     .drag_over::<DragFiles>(move |s, _, _, _| s.bg(rgb(accent_bg)))
                     .on_drop(cx.listener(move |this, d: &DragFiles, window, cx| {
-                        this.drop_files((*d.paths).clone(), p3.clone(), window.modifiers(), window.mouse_position(), cx);
+                        this.drop_files((*d.paths).clone(), p3.clone(), window.modifiers(), cx);
                     }))
                     .on_drop(cx.listener(move |this, ext: &ExternalPaths, window, cx| {
-                        this.drop_files(ext.0.to_vec(), p4.clone(), window.modifiers(), window.mouse_position(), cx);
+                        this.drop_files(ext.0.to_vec(), p4.clone(), window.modifiers(), cx);
+                    }))
+                    .on_drag(
+                        PinDrag { path: path.clone(), label: name.clone(), theme: t },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
+                    .drag_over::<PinDrag>(move |s, _, _, _| s.bg(rgb(accent_bg)))
+                    .on_drop(cx.listener(move |this, drag: &PinDrag, _, cx| {
+                        this.reorder_pin(drag.path.clone(), path.clone(), cx);
                     })),
             );
         }
@@ -1316,18 +1362,18 @@ impl FilesApp {
 
         if self.cfg.tags {
             col = col.child(heading("Tags"));
-            for (i, (name, color)) in TAG_PRESETS.iter().enumerate() {
-                let name: &'static str = name;
-                let color = *color;
+            for (i, name) in self.all_tag_names().into_iter().enumerate() {
+                let color = fsops::tag_color(&name);
+                let label = name.clone();
                 col = col.child(
                     row(("tag", i), false)
                         .child(div().w(px(12.)).h(px(12.)).rounded_full().flex_none().bg(rgb(color)))
-                        .child(div().flex_1().child(name))
+                        .child(div().flex_1().child(SharedString::from(label.clone())))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             // Tags live in extended attributes, so finding them means walking a tree.
                             let home = fsops::home_dir();
                             this.navigate(home, cx);
-                            this.start_search(fsops::SearchKind::Tag(name.to_string()), format!("Files tagged {name}"), cx);
+                            this.start_search(fsops::SearchKind::Tag(name.clone()), format!("Files tagged {name}"), cx);
                         })),
                 );
             }
@@ -1473,19 +1519,19 @@ impl FilesApp {
             }))
             .on_drop(cx.listener(move |this, d: &DragFiles, window, cx| {
                 this.tab_mut().active_pane = pane_ix;
-                if this.pane().in_trash() || this.pane().in_archive() || this.pane().search.is_some() || fsops::is_home_page(&this.pane().path) {
+                if this.pane().in_trash() || this.pane().search.is_some() || fsops::is_home_page(&this.pane().path) {
                     return;
                 }
-                let dest = this.pane().path.clone();
-                this.drop_files((*d.paths).clone(), dest, window.modifiers(), window.mouse_position(), cx);
+                let dest = this.pane().display_path();
+                this.drop_files((*d.paths).clone(), dest, window.modifiers(), cx);
             }))
             .on_drop(cx.listener(move |this, ext: &ExternalPaths, window, cx| {
                 this.tab_mut().active_pane = pane_ix;
-                if this.pane().in_trash() || this.pane().in_archive() || this.pane().search.is_some() || fsops::is_home_page(&this.pane().path) {
+                if this.pane().in_trash() || this.pane().search.is_some() || fsops::is_home_page(&this.pane().path) {
                     return;
                 }
-                let dest = this.pane().path.clone();
-                this.drop_files(ext.0.to_vec(), dest, window.modifiers(), window.mouse_position(), cx);
+                let dest = this.pane().display_path();
+                this.drop_files(ext.0.to_vec(), dest, window.modifiers(), cx);
             }));
 
         if dual {
@@ -1619,7 +1665,7 @@ impl FilesApp {
             match &pane.search {
                 Some(s) if s.running => "Searching…".into(),
                 Some(_) => "No results.".into(),
-                None if !pane.filter.is_empty() => "Nothing matches this filter.".into(),
+                None if !pane.filter.is_empty() || pane.type_filter != TypeFilter::All => "Nothing matches this filter.".into(),
                 None => "This folder is empty.".into(),
             }
         } else {
@@ -1696,6 +1742,9 @@ impl FilesApp {
             show_git: this.git.is_some(),
             git: this.git.as_ref().and_then(|g| g.status_for(&e.path)).map(Into::into),
             grid_sizes: this.cfg.grid_sizes,
+            col_size: this.cfg.col_size as f32,
+            col_date: this.cfg.col_date as f32,
+            col_kind: this.cfg.col_kind as f32,
         }
     }
 
@@ -1718,6 +1767,23 @@ impl FilesApp {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_sort(k, cx)))
         };
         let (show_date, show_kind) = (self.pane_w >= 480.0, self.pane_w >= 660.0);
+        let col_handle = |id: &'static str, which: u8, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .absolute()
+                .right_0()
+                .top_0()
+                .h_full()
+                .w(px(6.))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.begin_col_drag(which, f32::from(ev.position.x));
+                        cx.stop_propagation();
+                    }),
+                )
+        };
         let header = div()
             .flex()
             .flex_row()
@@ -1731,9 +1797,34 @@ impl FilesApp {
             .when(self.cfg.checkboxes, |d| d.child(div().w(px(18.)).flex_none()))
             .child(div().w(px(self.cfg.list_icon as f32)).flex_none())
             .child(cell("h-name", "Name", SortKey::Name, self, cx).flex_1())
-            .child(cell("h-size", "Size", SortKey::Size, self, cx).w(px(80.)).flex_none().flex().justify_end())
-            .when(show_date, |d| d.child(cell("h-date", "Date Modified", SortKey::Modified, self, cx).w(px(150.)).flex_none()))
-            .when(show_kind, |d| d.child(cell("h-kind", "Type", SortKey::Kind, self, cx).w(px(110.)).flex_none()))
+            .child(
+                div()
+                    .relative()
+                    .w(px(self.cfg.col_size as f32))
+                    .flex_none()
+                    .child(cell("h-size", "Size", SortKey::Size, self, cx).w_full().flex().justify_end())
+                    .child(col_handle("h-size-drag", 0, cx)),
+            )
+            .when(show_date, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .w(px(self.cfg.col_date as f32))
+                        .flex_none()
+                        .child(cell("h-date", "Date Modified", SortKey::Modified, self, cx).w_full())
+                        .child(col_handle("h-date-drag", 1, cx)),
+                )
+            })
+            .when(show_kind, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .w(px(self.cfg.col_kind as f32))
+                        .flex_none()
+                        .child(cell("h-kind", "Type", SortKey::Kind, self, cx).w_full())
+                        .child(col_handle("h-kind-drag", 2, cx)),
+                )
+            })
             .when(self.git.is_some(), |d| d.child(div().w(px(56.)).flex_none().text_color(rgb(t.dim)).child("Git")));
 
         self.ensure_visual(pane_ix, 1);
@@ -2066,7 +2157,9 @@ impl FilesApp {
         let t = self.theme;
         let pane = self.pane();
         let sel = pane.selected_entries();
-        let mut text = if fsops::is_home_page(&pane.path) {
+        let mut text = if let Some(s) = &self.status {
+            s.to_string()
+        } else if fsops::is_home_page(&pane.path) {
             fsops::start_page_label().to_string()
         } else if sel.is_empty() && self.cfg.status_counts {
             let dirs = pane.entries.iter().filter(|e| e.is_dir).count();
@@ -2090,9 +2183,11 @@ impl FilesApp {
             String::new()
         };
         if let Some(b) = &self.busy {
-            text.push_str(&format!("   |   {b}"));
-        } else         if let Some(s) = &self.status {
-            text.push_str(&format!("   |   {s}"));
+            if text.is_empty() {
+                text = b.to_string();
+            } else {
+                text.push_str(&format!("   |   {b}"));
+            }
         }
         if let Some(g) = &self.git {
             if g.dirty == 0 {
@@ -2199,7 +2294,22 @@ fn details_row(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> 
             name = name.child(tag_dots(&e.tags));
         }
         if c.searching && !e.subtitle.is_empty() {
-            name = name.child(div().max_w(px(240.)).truncate().text_xs().text_color(rgb(t.dim)).child(e.subtitle.clone()));
+            let folder = e.path.clone();
+            name = name.child(
+                div()
+                    .id(("search-folder", c.pane_ix * 1_000_000_000 + ix))
+                    .max_w(px(280.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(t.accent))
+                    .cursor_pointer()
+                    .child(e.subtitle.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_entry_folder(folder.clone(), cx);
+                        cx.stop_propagation();
+                    })),
+            );
         }
     }
     let row = div()
@@ -2219,9 +2329,9 @@ fn details_row(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> 
         .when(c.checkboxes, |d| d.child(select_box(ix, c, cx)))
         .child(entry_visual(e, c.icon_px, c.thumbs, &t))
         .child(name)
-        .child(div().w(px(80.)).flex_none().flex().justify_end().text_color(rgb(t.dim)).child(c.size_text.clone()))
-        .when(c.show_date, |d| d.child(div().w(px(150.)).flex_none().text_color(rgb(t.dim)).child(c.date_text.clone())))
-        .when(c.show_kind, |d| d.child(div().w(px(110.)).flex_none().truncate().text_color(rgb(t.dim)).child(e.kind.clone())))
+        .child(div().w(px(c.col_size)).flex_none().flex().justify_end().text_color(rgb(t.dim)).child(c.size_text.clone()))
+        .when(c.show_date, |d| d.child(div().w(px(c.col_date)).flex_none().text_color(rgb(t.dim)).child(c.date_text.clone())))
+        .when(c.show_kind, |d| d.child(div().w(px(c.col_kind)).flex_none().truncate().text_color(rgb(t.dim)).child(e.kind.clone())))
         .when(c.show_git, |d| {
             d.child(div().w(px(56.)).flex_none().text_xs().text_color(rgb(t.accent)).child(c.git.clone().unwrap_or_default()))
         });
@@ -2302,6 +2412,25 @@ fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> St
                 .child(entry_visual(e, c.icon_px, c.thumbs, &t)),
         )
         .child(label)
+        .when(c.searching && !e.subtitle.is_empty(), |d| {
+            let folder = e.path.clone();
+            d.child(
+                div()
+                    .id(("grid-folder", c.pane_ix * 1_000_000_000 + ix))
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(t.accent))
+                    .cursor_pointer()
+                    .child(e.subtitle.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_entry_folder(folder.clone(), cx);
+                        cx.stop_propagation();
+                    })),
+            )
+        })
         .when(c.grid_sizes, |d| {
             let size = if c.size_text.is_empty() {
                 if e.is_dir { "Folder".to_string() } else { String::new() }
@@ -2352,6 +2481,25 @@ fn card_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> St
                 .child(entry_visual(e, c.icon_px, c.thumbs, &t)),
         )
         .child(label)
+        .when(c.searching && !e.subtitle.is_empty(), |d| {
+            let folder = e.path.clone();
+            d.child(
+                div()
+                    .id(("card-folder", c.pane_ix * 1_000_000_000 + ix))
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgb(t.accent))
+                    .cursor_pointer()
+                    .child(e.subtitle.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_entry_folder(folder.clone(), cx);
+                        cx.stop_propagation();
+                    })),
+            )
+        })
         .child(div().w_full().truncate().text_center().text_xs().text_color(rgb(t.dim)).child(meta))
         .when(c.show_tags && !e.tags.is_empty(), |d| d.child(tag_dots(&e.tags)));
     wire_entry(cell, ix, e, c, cx)
@@ -2368,6 +2516,24 @@ fn list_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> St
         name = name.child(div().truncate().child(c.display_name.clone()));
         if c.show_tags && !e.tags.is_empty() {
             name = name.child(tag_dots(&e.tags));
+        }
+        if c.searching && !e.subtitle.is_empty() {
+            let folder = e.path.clone();
+            name = name.child(
+                div()
+                    .id(("list-folder", c.pane_ix * 1_000_000_000 + ix))
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(t.accent))
+                    .cursor_pointer()
+                    .child(e.subtitle.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_entry_folder(folder.clone(), cx);
+                        cx.stop_propagation();
+                    })),
+            );
         }
     }
     let cell = div()
@@ -2503,9 +2669,8 @@ impl FilesApp {
 
         let mut tags = div().flex().flex_row().flex_wrap().gap_2();
         if self.cfg.tags {
-            for (i, (name, color)) in TAG_PRESETS.iter().enumerate() {
-                let name: &'static str = name;
-                let color = *color;
+            for (i, name) in self.all_tag_names().into_iter().enumerate() {
+                let color = fsops::tag_color(&name);
                 tags = tags.child(
                     div()
                         .id(("tagchip", i))
@@ -2522,9 +2687,9 @@ impl FilesApp {
                         .border_color(rgb(t.border))
                         .hover(|s| s.bg(fill(t.hover, lift(self.cfg.content_alpha()))))
                         .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(rgb(color)))
-                        .child(name)
+                        .child(SharedString::from(name.clone()))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_search(fsops::SearchKind::Tag(name.to_string()), format!("Files tagged {name}"), cx);
+                            this.start_search(fsops::SearchKind::Tag(name.clone()), format!("Files tagged {name}"), cx);
                         })),
                 );
             }
@@ -2754,13 +2919,10 @@ impl FilesApp {
         for o in self.ops.iter().rev().take(6) {
             let id = o.id;
             let running = matches!(o.state, OpState::Running);
-            let (frac, current) = match &o.progress {
-                Some(p) => (Some(p.fraction()), p.current.lock().map(|c| c.clone()).unwrap_or_default()),
-                None => (None, String::new()),
-            };
+            let frac = o.progress.as_ref().map(|p| p.fraction());
             let status: String = match &o.state {
-                OpState::Running => match frac {
-                    Some(f) => format!("{:.0}%  {current}", f * 100.0),
+                OpState::Running => match &o.progress {
+                    Some(p) => p.status_line(),
                     None => "Working…".into(),
                 },
                 OpState::Done => "Completed".into(),
@@ -2802,17 +2964,39 @@ impl FilesApp {
                     )
                     .child(if running {
                         if o.progress.is_some() {
+                            let paused = o.progress.as_ref().is_some_and(|p| p.paused());
                             div()
-                                .id(("op-cancel", id as usize))
-                                .px_2()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(t.hover)))
-                                .child("Cancel")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_op(id);
-                                    cx.notify();
-                                }))
+                                .id(("op-controls", id as usize))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(("op-pause", id as usize))
+                                        .px_2()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(t.hover)))
+                                        .child(if paused { "Resume" } else { "Pause" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_pause_op(id);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(("op-cancel", id as usize))
+                                        .px_2()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(t.hover)))
+                                        .child("Cancel")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_op(id);
+                                            cx.notify();
+                                        })),
+                                )
                         } else {
                             div().id(("op-wait", id as usize))
                         }
@@ -2846,6 +3030,76 @@ impl FilesApp {
             .with_priority(5)
             .into_any_element(),
         )
+    }
+
+    pub fn render_recent_dirs(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(self.edit, Some(Edit::Address)) {
+            return None;
+        }
+        let typed = self.edit_buf.text.trim();
+        if typed.starts_with('>') || typed.starts_with('?') || typed.contains("://") {
+            return None;
+        }
+        let needle = typed.to_lowercase();
+        let current = self.pane().display_path().display().to_string();
+        let show_all = needle.is_empty() || typed == current;
+        let dirs: Vec<PathBuf> = self
+            .cfg
+            .recent_dirs
+            .iter()
+            .filter(|p| p.is_dir())
+            .filter(|p| show_all || p.display().to_string().to_lowercase().contains(&needle))
+            .take(8)
+            .cloned()
+            .collect();
+        if dirs.is_empty() {
+            return None;
+        }
+        let t = self.theme;
+        let mut top = 52.0;
+        if !(self.cfg.hide_single_tab && self.tabs.len() < 2) {
+            top += 44.0;
+        }
+        let mut list = div()
+            .id("recent-dirs")
+            .absolute()
+            .top(px(top))
+            .left(px(88.))
+            .w(px((self.vw - 120.0).clamp(280.0, 560.0)))
+            .flex()
+            .flex_col()
+            .p_1()
+            .rounded_lg()
+            .bg(fill(t.menu, self.cfg.menu_alpha()))
+            .border_1()
+            .border_color(rgb(t.border))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        list = list.child(div().px_3().py_1().text_xs().text_color(rgb(t.dim)).child("Recent folders"));
+        for (i, path) in dirs.into_iter().enumerate() {
+            let label = path.display().to_string();
+            let go = path.clone();
+            list = list.child(
+                div()
+                    .id(("recent-dir", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h(px(30.))
+                    .px_3()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(fill(t.hover, lift(self.cfg.menu_alpha()))))
+                    .child(div().flex_1().truncate().child(SharedString::from(label)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit = None;
+                        this.navigate(go.clone(), cx);
+                        window.focus(&this.focus, cx);
+                    })),
+            );
+        }
+        Some(deferred(list).with_priority(20).into_any_element())
     }
 
     pub fn render_palette(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2947,7 +3201,26 @@ fn column_row(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> S
     let name = if let Some(buf) = &c.rename {
         div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t))
     } else {
-        div().flex_1().truncate().child(c.display_name.clone())
+        let mut n = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden().child(div().truncate().child(c.display_name.clone()));
+        if c.searching && !e.subtitle.is_empty() {
+            let folder = e.path.clone();
+            n = n.child(
+                div()
+                    .id(("col-folder", c.pane_ix * 1_000_000_000 + ix))
+                    .max_w(px(120.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(t.accent))
+                    .cursor_pointer()
+                    .child(e.subtitle.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_entry_folder(folder.clone(), cx);
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        n
     };
     let row = div()
         .id(("colcur-row", c.pane_ix * 1_000_000_000 + ix))

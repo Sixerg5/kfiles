@@ -29,6 +29,7 @@ pub struct FilesApp {
     pub drives: Vec<Drive>,
     pub clipboard: Option<(Vec<PathBuf>, bool)>,
     pub undo: Vec<Undo>,
+    pub redo: Vec<Undo>,
     pub edit: Option<Edit>,
     pub edit_buf: TextBuf,
     pub menu: Option<Menu>,
@@ -50,7 +51,6 @@ pub struct FilesApp {
     /// Failed thumbnail attempts: path -> (fail count, next retry, mtime, size).
     pub thumb_retry: HashMap<PathBuf, (u8, Instant, Option<std::time::SystemTime>, u64)>,
     pub thumb_running: bool,
-    pub pending_drop: Option<PendingDrop>,
     pub sb_drag: Option<(usize, f32, f32)>,
     pub ta_buf: String,
     pub ta_time: Option<Instant>,
@@ -80,6 +80,8 @@ pub struct FilesApp {
     pub props_w: f32,
     pub props_h: f32,
     pub props_resize: Option<(f32, f32, f32, f32)>,
+    /// Details column being resized: 0 size, 1 date, 2 type, plus the pointer x and width at drag start.
+    pub col_drag: Option<(u8, f32, u32)>,
     pub focus: FocusHandle,
     pub preview_seq: u64,
     pub settings_page: u8,
@@ -110,6 +112,8 @@ impl FilesApp {
         let mut cfg = Config::load();
         let animations = cfg.animations;
         let search_everywhere = cfg.search_everywhere_default;
+        let props_w = cfg.props_w as f32;
+        let props_h = cfg.props_h as f32;
         let (theme, font) = Theme::load(cfg.theme);
         let mut select_after: Option<PathBuf> = None;
         let mut start = match cfg.startup {
@@ -179,6 +183,7 @@ impl FilesApp {
             drives: fsops::drives(),
             clipboard: None,
             undo: Vec::new(),
+            redo: Vec::new(),
             edit: None,
             edit_buf: TextBuf::default(),
             menu: None,
@@ -195,7 +200,6 @@ impl FilesApp {
             thumb_seen: HashSet::new(),
             thumb_retry: HashMap::new(),
             thumb_running: false,
-            pending_drop: None,
             sb_drag: None,
             ta_buf: String::new(),
             ta_time: None,
@@ -222,9 +226,10 @@ impl FilesApp {
             dev_sig: fsops::device_signature(),
             vw: 1280.0,
             vh: 800.0,
-            props_w: 640.0,
-            props_h: 580.0,
+            props_w,
+            props_h,
             props_resize: None,
+            col_drag: None,
             focus: cx.focus_handle(),
             preview_seq: 0,
             settings_page: 0,
@@ -246,6 +251,8 @@ impl FilesApp {
         if let Some(path) = select_after {
             app.pane_mut().select_paths(&[path]);
         }
+        let here = app.pane().path.clone();
+        app.remember_dir(&here);
         app.recent = fsops::recent_files(12);
         app.sync_watch();
         app.refresh_folder_sizes(cx);
@@ -833,8 +840,31 @@ impl FilesApp {
         if let Some(o) = self.ops.iter().find(|o| o.id == id) {
             if let Some(p) = &o.progress {
                 p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                p.set_paused(false);
             }
         }
+    }
+
+    pub fn toggle_pause_op(&mut self, id: u64) {
+        if let Some(o) = self.ops.iter().find(|o| o.id == id) {
+            if let Some(p) = &o.progress {
+                p.set_paused(!p.paused());
+            }
+        }
+    }
+
+    fn push_undo(&mut self, action: Undo) {
+        self.redo.clear();
+        self.undo.push(action);
+    }
+
+    fn remember_dir(&mut self, path: &Path) {
+        if fsops::is_home_page(path) || !path.is_dir() {
+            return;
+        }
+        self.cfg.recent_dirs.retain(|p| p != path);
+        self.cfg.recent_dirs.insert(0, path.to_path_buf());
+        self.cfg.recent_dirs.truncate(12);
     }
 
     // ----- navigation --------------------------------------------------------------------------
@@ -876,12 +906,15 @@ impl FilesApp {
         }
         pane.forward.clear();
         pane.filter.clear();
+        pane.type_filter = TypeFilter::All;
         pane.search = None;
         pane.clear_selection();
         pane.cursor = None;
         pane.reload(&o);
         self.status = None;
-        if fsops::is_home_page(&self.pane().path) {
+        let here = self.pane().path.clone();
+        self.remember_dir(&here);
+        if fsops::is_home_page(&here) {
             self.recent = fsops::recent_files(12);
         }
         self.scroll_top();
@@ -898,9 +931,12 @@ impl FilesApp {
         pane.path = loc.path;
         pane.archive_inner = loc.inner;
         pane.filter.clear();
+        pane.type_filter = TypeFilter::All;
         pane.search = None;
         pane.clear_selection();
         pane.reload(&o);
+        let here = self.pane().path.clone();
+        self.remember_dir(&here);
         self.scroll_top();
         self.changed(cx);
     }
@@ -1397,7 +1433,7 @@ impl FilesApp {
             |this, res, cx| {
                 match res {
                     Ok(created) => {
-                        this.undo.push(Undo::Copied(created.clone()));
+                        this.push_undo(Undo::Copied(created.clone()));
                         this.reload_all();
                         this.pane_mut().select_paths(&created);
                         this.say(format!("Duplicated {} item{}", created.len(), plural(created.len())));
@@ -1464,7 +1500,7 @@ impl FilesApp {
                 match res {
                     Ok(outs) => {
                         for out in &outs {
-                            this.undo.push(Undo::Created(out.clone()));
+                            this.push_undo(Undo::Created(out.clone()));
                         }
                         this.say(if outs.len() == 1 {
                             format!("Extracted to {}", outs[0].display())
@@ -1482,7 +1518,7 @@ impl FilesApp {
     }
 
     pub fn paste_into(&mut self, dest: PathBuf, cx: &mut Context<Self>) {
-        if dest.is_file() {
+        if dest.is_file() && !fsops::is_archive(&dest) {
             return;
         }
         let from_system = fsops::get_file_clipboard();
@@ -1581,29 +1617,6 @@ impl FilesApp {
             self.pane_mut().select_paths(&[target]);
             self.changed(cx);
         }
-    }
-
-    pub fn calculate_selected_size(&mut self, cx: &mut Context<Self>) {
-        let paths = self.pane().selected_paths();
-        if paths.is_empty() {
-            return;
-        }
-        self.run_task(
-            "Calculating size…",
-            move || fsops::total_size(&paths),
-            |this, (bytes, files), cx| {
-                this.dialog = Some(Dialog::Info {
-                    title: "Folder size".into(),
-                    rows: vec![
-                        ("Size".into(), fsops::format_size(bytes)),
-                        ("Files".into(), files.to_string()),
-                    ],
-                    body: String::new(),
-                });
-                this.changed(cx);
-            },
-            cx,
-        );
     }
 
     pub fn invert_selection(&mut self, cx: &mut Context<Self>) {
@@ -1827,7 +1840,6 @@ impl FilesApp {
                 self.cfg.menu_mount = defaults.menu_mount;
                 self.cfg.menu_exec = defaults.menu_exec;
                 self.cfg.menu_copy_uri = defaults.menu_copy_uri;
-                self.cfg.menu_calc_size = defaults.menu_calc_size;
             }
             5 => {
                 self.cfg.restore_session = defaults.restore_session;
@@ -1869,10 +1881,6 @@ impl FilesApp {
         if self.pane().in_trash() || fsops::is_home_page(&self.pane().path) {
             return;
         }
-        if self.pane().in_archive() {
-            self.say("Archives are read-only here. Extract first to change them.");
-            return;
-        }
         let from_system = fsops::get_file_clipboard();
         let Some((items, cut)) = from_system.or_else(|| self.clipboard.clone()) else {
             self.say("Nothing to paste");
@@ -1885,8 +1893,8 @@ impl FilesApp {
 
     /// Entry point for paste / drop / copy-to-other-pane. Asks what to do if names clash.
     pub fn transfer_to(&mut self, items: Vec<PathBuf>, dest: PathBuf, cut: bool, cx: &mut Context<Self>) {
-        if dest.is_file() && fsops::is_archive(&dest) || self.pane().in_archive() && dest == self.pane().path {
-            self.say("Archives are read-only here. Extract first to change them.");
+        if let Some((archive, inner)) = archive_drop_target(&dest, self.pane()) {
+            self.add_into_archive(items, archive, inner, cut, cx);
             return;
         }
         if items.iter().any(|p| !fsops::path_present(p) && fsops::split_archive_member(p).is_some()) {
@@ -1907,6 +1915,15 @@ impl FilesApp {
 
     pub fn start_transfer(&mut self, items: Vec<PathBuf>, dest: PathBuf, cut: bool, policy: Conflict, cx: &mut Context<Self>) {
         self.dialog = None;
+        if let Some((need, free)) = fsops::copy_space_shortfall(&items, &dest, cut) {
+            self.say(format!(
+                "Not enough space: need {}, {} free",
+                fsops::format_size(need),
+                fsops::format_size(free)
+            ));
+            cx.notify();
+            return;
+        }
         let n = items.len();
         let dest_name = dest.file_name().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
         let label = format!("{} {n} item{} to {dest_name}", if cut { "Moving" } else { "Copying" }, plural(n));
@@ -1919,7 +1936,7 @@ impl FilesApp {
             move |this, t, cx| {
                 let created: Vec<PathBuf> = t.pairs.iter().map(|(_, d)| d.clone()).collect();
                 if !t.pairs.is_empty() {
-                    this.undo.push(if cut {
+                    this.push_undo(if cut {
                         if t.displaced.is_empty() {
                             Undo::Moved(t.pairs.clone())
                         } else {
@@ -2014,7 +2031,7 @@ impl FilesApp {
             },
             |this, (done, err), cx| {
                 if !done.is_empty() {
-                    this.undo.push(Undo::Trashed(done.clone()));
+                    this.push_undo(Undo::Trashed(done.clone()));
                 }
                 this.say(match err {
                     Some(e) => format!("Couldn't move to Trash: {e}"),
@@ -2118,10 +2135,43 @@ impl FilesApp {
             },
             |this, (u, res), cx| {
                 match res {
-                    Ok(msg) => this.say(msg),
+                    Ok(msg) => {
+                        this.redo.push(u);
+                        this.say(msg);
+                    }
                     Err(e) => {
                         this.undo.push(u);
                         this.say(format!("Couldn't undo: {e}"));
+                    }
+                }
+                this.reload_all();
+                this.changed(cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        let Some(u) = self.redo.pop() else {
+            self.say("Nothing to redo");
+            cx.notify();
+            return;
+        };
+        self.run_task(
+            "Redoing…",
+            move || {
+                let result = fsops::perform_redo(u.clone());
+                (u, result)
+            },
+            |this, (u, res), cx| {
+                match res {
+                    Ok((updated, msg)) => {
+                        this.undo.push(updated);
+                        this.say(msg);
+                    }
+                    Err(e) => {
+                        this.redo.push(u);
+                        this.say(format!("Couldn't redo: {e}"));
                     }
                 }
                 this.reload_all();
@@ -2156,7 +2206,7 @@ impl FilesApp {
         let res = if folder { fs::create_dir(&path) } else { fs::File::create(&path).map(|_| ()) };
         match res {
             Ok(()) => {
-                self.undo.push(Undo::Created(path.clone()));
+                self.push_undo(Undo::Created(path.clone()));
                 self.reload_all();
                 self.pane_mut().select_paths(std::slice::from_ref(&path));
                 self.begin_rename(cx);
@@ -2229,7 +2279,7 @@ impl FilesApp {
                 cx.notify();
             }
             Some(Edit::Palette) => self.cancel_edit(cx),
-            Some(Edit::BulkPattern) | None => {}
+            Some(Edit::BulkPattern) | Some(Edit::TagName) | Some(Edit::SelectPattern) | None => {}
         }
     }
 
@@ -2270,7 +2320,7 @@ impl FilesApp {
                 }
                 match fs::rename(&path, &to) {
                     Ok(()) => {
-                        self.undo.push(Undo::Rename { from: path, to: to.clone() });
+                        self.push_undo(Undo::Rename { from: path, to: to.clone() });
                         self.say(format!("Renamed to \"{text}\""));
                         self.reload_all();
                         self.pane_mut().select_paths(&[to]);
@@ -2286,6 +2336,13 @@ impl FilesApp {
                     *pattern = text;
                 }
                 self.apply_bulk_rename(cx);
+            }
+            Edit::TagName => self.add_custom_tag(&text, cx),
+            Edit::SelectPattern => {
+                if let Some(Dialog::SelectPattern { pattern }) = &mut self.dialog {
+                    *pattern = text;
+                }
+                self.apply_select_pattern(cx);
             }
         }
     }
@@ -2308,7 +2365,7 @@ impl FilesApp {
             Ok(pairs) => {
                 let new_paths: Vec<PathBuf> = pairs.iter().map(|(_, t)| t.clone()).collect();
                 if !pairs.is_empty() {
-                    self.undo.push(Undo::Renames(pairs));
+                    self.push_undo(Undo::Renames(pairs));
                 }
                 self.reload_all();
                 self.pane_mut().select_paths(&new_paths);
@@ -2514,7 +2571,7 @@ impl FilesApp {
             self.menu = None;
             self.dialog = None;
             cx.notify();
-        } else if self.pane().search.is_some() || !self.pane().filter.is_empty() {
+        } else if self.pane().search.is_some() || !self.pane().filter.is_empty() || self.pane().type_filter != TypeFilter::All {
             self.exit_search(cx);
         } else {
             self.clear_selection(cx);
@@ -2610,6 +2667,7 @@ impl FilesApp {
         self.edit = None;
         let p = self.pane_mut();
         p.filter.clear();
+        p.type_filter = TypeFilter::All;
         if p.search.take().is_some() {
             p.reload(&o);
         } else {
@@ -2620,7 +2678,7 @@ impl FilesApp {
 
     // ----- tags, pins, misc --------------------------------------------------------------------
 
-    pub fn toggle_tag(&mut self, tag: &'static str, cx: &mut Context<Self>) {
+    pub fn toggle_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
         if !self.cfg.tags {
             return;
         }
@@ -2649,6 +2707,157 @@ impl FilesApp {
         });
         self.reload_all();
         self.changed(cx);
+    }
+
+    pub fn all_tag_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fsops::TAG_PRESETS.iter().map(|(n, _)| (*n).to_string()).collect();
+        for tag in &self.cfg.custom_tags {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(tag)) {
+                names.push(tag.clone());
+            }
+        }
+        names
+    }
+
+    pub fn open_tag_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.cfg.tags {
+            self.say("Turn on tags in Configure kfiles first");
+            cx.notify();
+            return;
+        }
+        self.dialog = Some(Dialog::Tags);
+        self.start_edit(Edit::TagName, String::new(), cx);
+    }
+
+    pub fn add_custom_tag(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim();
+        if !fsops::valid_tag_name(name) {
+            self.say("A tag name can't be empty or contain a comma");
+            self.start_edit(Edit::TagName, name.to_string(), cx);
+            return;
+        }
+        if self.cfg.custom_tags.iter().any(|t| t.eq_ignore_ascii_case(name))
+            || fsops::TAG_PRESETS.iter().any(|(preset, _)| preset.eq_ignore_ascii_case(name))
+        {
+            self.say(format!("Tag \"{name}\" already exists"));
+        } else {
+            self.cfg.custom_tags.push(name.to_string());
+            self.cfg.save();
+        }
+        self.dialog = Some(Dialog::Tags);
+        self.start_edit(Edit::TagName, String::new(), cx);
+    }
+
+    pub fn remove_custom_tag(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.cfg.custom_tags.retain(|t| !t.eq_ignore_ascii_case(name));
+        self.cfg.save();
+        cx.notify();
+    }
+
+    pub fn open_disk_usage(&mut self, cx: &mut Context<Self>) {
+        if self.pane().in_archive() || fsops::is_home_page(&self.pane().path) || !self.pane().path.is_dir() {
+            self.say("Open a folder to see what is using space");
+            cx.notify();
+            return;
+        }
+        let path = self.pane().path.clone();
+        self.dialog = Some(Dialog::DiskUsage { path: path.clone(), rows: None });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let rows = cx.background_executor().spawn({
+                let path = path.clone();
+                async move { fsops::folder_usage(&path) }
+            }).await;
+            this.update(cx, |this, cx| {
+                if let Some(Dialog::DiskUsage { path: open, rows: slot }) = &mut this.dialog {
+                    if *open == path {
+                        *slot = Some(rows);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn set_folder_icon(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.pane().selected_paths().into_iter().find(|p| p.is_dir()) else {
+            self.say("Select a folder to set its icon");
+            cx.notify();
+            return;
+        };
+        if self.pane().in_archive() {
+            self.say("Archives are read-only here. Extract first to change them.");
+            cx.notify();
+            return;
+        }
+        self.spawn_bg(
+            fsops::choose_icon_file,
+            move |this, icon, cx| {
+                let Some(icon) = icon else {
+                    if !fsops::has_tool("kdialog") && !fsops::has_tool("zenity") {
+                        this.say("Install kdialog or zenity to choose an icon");
+                    }
+                    cx.notify();
+                    return;
+                };
+                match fsops::set_folder_icon(&path, &icon) {
+                    Ok(()) => {
+                        this.say("Folder icon updated");
+                        this.reload_all();
+                    }
+                    Err(e) => this.say(e),
+                }
+                this.changed(cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn clear_folder_icon(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.pane().selected_paths().into_iter().find(|p| p.is_dir()) else { return };
+        match fsops::clear_folder_icon(&path) {
+            Ok(()) => {
+                self.reload_all();
+                self.say("Folder icon reset");
+            }
+            Err(e) => self.say(e),
+        }
+        self.changed(cx);
+    }
+
+    fn add_into_archive(&mut self, items: Vec<PathBuf>, archive: PathBuf, inner: PathBuf, cut: bool, cx: &mut Context<Self>) {
+        if items.iter().any(|p| p == &archive || fsops::split_archive_member(p).is_some()) {
+            self.say("Extract files from an archive before adding them to another archive.");
+            cx.notify();
+            return;
+        }
+        let archive2 = archive.clone();
+        self.run_task(
+            "Adding to archive…",
+            move || {
+                let result = fsops::add_to_archive(&archive, &inner, &items);
+                if result.is_ok() && cut {
+                    for item in &items {
+                        let _ = if item.is_dir() { fs::remove_dir_all(item) } else { fs::remove_file(item) };
+                    }
+                }
+                result
+            },
+            move |this, result, cx| {
+                match result {
+                    Ok(()) => this.say(format!(
+                        "Added to {}",
+                        archive2.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "archive".into())
+                    )),
+                    Err(e) => this.say(e),
+                }
+                this.reload_all();
+                this.changed(cx);
+            },
+            cx,
+        );
     }
 
     pub fn pin(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -2873,7 +3082,7 @@ impl FilesApp {
             |this, res, cx| {
                 match res {
                     Ok(out) => {
-                        this.undo.push(Undo::Created(out.clone()));
+                            this.push_undo(Undo::Created(out.clone()));
                         this.say(format!("Created {}", out.file_name().unwrap_or_default().to_string_lossy()));
                         this.reload_all();
                         this.pane_mut().select_paths(&[out]);
@@ -2912,7 +3121,7 @@ impl FilesApp {
                 match res {
                     Ok(outs) => {
                         for out in &outs {
-                            this.undo.push(Undo::Created(out.clone()));
+                            this.push_undo(Undo::Created(out.clone()));
                         }
                         this.say(if outs.len() == 1 {
                             format!("Extracted to {}", outs[0].file_name().unwrap_or_default().to_string_lossy())
@@ -2973,11 +3182,11 @@ impl FilesApp {
             let media_path = path.clone();
             cx.spawn(async move |this, cx| {
                 let path = media_path.clone();
-                let rows = cx.background_executor().spawn(async move { fsops::mediainfo_rows(&media_path) }).await;
+                let details = cx.background_executor().spawn(async move { fsops::mediainfo_details(&media_path) }).await;
                 this.update(cx, |this, cx| {
                     if let Some(Dialog::Properties { paths, media, .. }) = &mut this.dialog {
                         if paths.len() == 1 && paths[0] == path {
-                            *media = Some(rows);
+                            *media = Some(details);
                             cx.notify();
                         }
                     }
@@ -2994,6 +3203,114 @@ impl FilesApp {
         let max_h = (self.vh - 32.0).max(360.0);
         self.props_w = (sw + x - sx).clamp(420.0, max_w);
         self.props_h = (sh + y - sy).clamp(360.0, max_h);
+        cx.notify();
+    }
+
+    pub fn finish_props_resize(&mut self) {
+        self.props_resize = None;
+        let w = self.props_w.round() as u32;
+        let h = self.props_h.round() as u32;
+        if self.cfg.props_w != w || self.cfg.props_h != h {
+            self.cfg.props_w = w;
+            self.cfg.props_h = h;
+            self.cfg.save();
+        }
+    }
+
+    pub fn begin_col_drag(&mut self, which: u8, x: f32) {
+        let w = match which {
+            1 => self.cfg.col_date,
+            2 => self.cfg.col_kind,
+            _ => self.cfg.col_size,
+        };
+        self.col_drag = Some((which, x, w));
+    }
+
+    pub fn drag_col(&mut self, x: f32, cx: &mut Context<Self>) {
+        let Some((which, sx, sw)) = self.col_drag else { return };
+        let next = (sw as f32 + x - sx).round() as i32;
+        match which {
+            1 => self.cfg.col_date = next.clamp(90, 280) as u32,
+            2 => self.cfg.col_kind = next.clamp(70, 240) as u32,
+            _ => self.cfg.col_size = next.clamp(56, 240) as u32,
+        }
+        cx.notify();
+    }
+
+    pub fn finish_col_drag(&mut self) {
+        if self.col_drag.take().is_some() {
+            self.cfg.save();
+        }
+    }
+
+    pub fn set_type_filter(&mut self, filter: TypeFilter, cx: &mut Context<Self>) {
+        let o = self.opts();
+        let p = self.pane_mut();
+        p.type_filter = filter;
+        if p.search.is_none() {
+            p.rebuild(&o);
+        }
+        self.changed(cx);
+    }
+
+    pub fn open_select_pattern(&mut self, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::SelectPattern { pattern: "*.".into() });
+        self.start_edit(Edit::SelectPattern, "*.".into(), cx);
+    }
+
+    pub fn apply_select_pattern(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.edit, Some(Edit::SelectPattern)) {
+            if let Some(Dialog::SelectPattern { pattern }) = &mut self.dialog {
+                *pattern = self.edit_buf.text.trim().to_string();
+            }
+        }
+        let pattern = match &self.dialog {
+            Some(Dialog::SelectPattern { pattern }) => pattern.clone(),
+            _ => self.edit_buf.text.trim().to_string(),
+        };
+        self.dialog = None;
+        self.edit = None;
+        if pattern.trim().is_empty() {
+            cx.notify();
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .pane()
+            .entries
+            .iter()
+            .filter(|e| fsops::name_matches(&pattern, &e.name))
+            .map(|e| e.path.clone())
+            .collect();
+        let n = paths.len();
+        self.pane_mut().select_paths(&paths);
+        self.say(format!("Selected {n} item{}", plural(n)));
+        self.changed(cx);
+    }
+
+    pub fn open_entry_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some((archive, member)) = fsops::split_archive_member(&path) {
+            let inner = member.parent().map(Path::to_path_buf).unwrap_or_default();
+            self.navigate_loc(NavLoc { path: archive, inner: Some(inner) }, cx);
+        } else {
+            let Some(parent) = path.parent().map(Path::to_path_buf) else { return };
+            self.navigate(parent, cx);
+        }
+        self.pane_mut().select_paths(&[path]);
+        self.changed(cx);
+    }
+
+    pub fn reorder_pin(&mut self, from: PathBuf, onto: PathBuf, cx: &mut Context<Self>) {
+        if from == onto {
+            return;
+        }
+        let Some(from_ix) = self.cfg.pins.iter().position(|p| p == &from) else { return };
+        let Some(mut onto_ix) = self.cfg.pins.iter().position(|p| p == &onto) else { return };
+        let pin = self.cfg.pins.remove(from_ix);
+        if from_ix < onto_ix {
+            onto_ix -= 1;
+        }
+        self.cfg.pins.insert(onto_ix, pin);
+        self.cfg.save();
         cx.notify();
     }
 
@@ -3368,6 +3685,9 @@ impl FilesApp {
                 if let Some(pane) = this.tabs.get_mut(t).and_then(|t| t.panes.get_mut(p)) {
                     if pane.path == archive2 && pane.search.is_some() {
                         let n = results.len();
+                        for e in &mut results {
+                            e.subtitle = e.path.parent().map(|p| p.display().to_string()).unwrap_or_default().into();
+                        }
                         pane.entries = results;
                         pane.rebuild_visual(o.group_by, pane.list_cols.max(1));
                         if let Some(s) = pane.search.as_mut() {
@@ -3517,4 +3837,22 @@ fn read_text_preview(path: &PathBuf, size: u64) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
     Some(text.lines().take(40).collect::<Vec<_>>().join("\n"))
+}
+
+fn archive_drop_target(dest: &Path, pane: &crate::model::Pane) -> Option<(PathBuf, PathBuf)> {
+    if dest.is_file() && fsops::is_archive(dest) {
+        return Some((dest.to_path_buf(), PathBuf::new()));
+    }
+    if let Some((archive, member)) = fsops::split_archive_member(dest) {
+        let inner = if dest == pane.display_path() {
+            pane.archive_inner.clone().unwrap_or_default()
+        } else {
+            member
+        };
+        return Some((archive, inner));
+    }
+    if pane.in_archive() && (dest == pane.path || dest == pane.display_path()) {
+        return Some((pane.path.clone(), pane.archive_inner.clone().unwrap_or_default()));
+    }
+    None
 }

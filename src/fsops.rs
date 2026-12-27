@@ -12,7 +12,7 @@ use std::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use chrono::{DateTime, Local};
@@ -601,6 +601,9 @@ fn strip_svg_attr(tag: &str, name: &str) -> String {
 
 fn resolve_icon(path: &Path, is_dir: bool) -> Option<Arc<Path>> {
     if is_dir {
+        if let Some(icon) = custom_folder_icon(path) {
+            return Some(icon);
+        }
         let mut names: Vec<String> = Vec::new();
         names.extend(folder_icon_name(path).map(String::from));
         names.push("folder".into());
@@ -636,6 +639,110 @@ fn file_icon_key(path: &Path) -> String {
         Some(ext) if !ext.is_empty() => ext.to_ascii_lowercase(),
         _ => format!("name:{name}"),
     }
+}
+
+/// Dolphin and KDE store a folder's icon in `.directory`. A theme name or an image path both work.
+pub fn custom_folder_icon(path: &Path) -> Option<Arc<Path>> {
+    let spec = folder_icon_spec(path)?;
+    let candidate = PathBuf::from(&spec);
+    let file = if candidate.is_absolute() {
+        candidate
+    } else {
+        path.join(&candidate)
+    };
+    if file.is_file() {
+        return Some(Arc::from(prepare_icon(&file).as_path()));
+    }
+    lookup_icon(&[spec, "folder".into()])
+}
+
+fn folder_icon_spec(path: &Path) -> Option<String> {
+    let desktop = path.join(".directory");
+    if let Ok(text) = fs::read_to_string(&desktop) {
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("Icon=") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    match xattr::get(path, "metadata::custom-icon") {
+        Ok(Some(v)) => {
+            let value = String::from_utf8_lossy(&v).trim().trim_start_matches("file://").to_string();
+            (!value.is_empty()).then_some(value)
+        }
+        _ => None,
+    }
+}
+
+pub fn set_folder_icon(path: &Path, icon: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("Only folders can have a custom icon.".into());
+    }
+    if !icon.is_file() {
+        return Err("Choose an image file for the icon.".into());
+    }
+    let desktop = path.join(".directory");
+    let mut lines = fs::read_to_string(&desktop).unwrap_or_else(|_| "[Desktop Entry]\n".into()).lines().map(str::to_string).collect::<Vec<_>>();
+    if !lines.iter().any(|l| l.trim() == "[Desktop Entry]") {
+        lines.insert(0, "[Desktop Entry]".into());
+    }
+    let icon_line = format!("Icon={}", icon.display());
+    if let Some(existing) = lines.iter_mut().find(|l| l.starts_with("Icon=")) {
+        *existing = icon_line;
+    } else {
+        lines.push(icon_line);
+    }
+    fs::write(&desktop, lines.join("\n") + "\n").map_err(|e| format!("Couldn't save the folder icon: {e}"))?;
+    let _ = xattr::set(path, "metadata::custom-icon", icon.display().to_string().as_bytes());
+    Ok(())
+}
+
+pub fn clear_folder_icon(path: &Path) -> Result<(), String> {
+    let desktop = path.join(".directory");
+    if let Ok(text) = fs::read_to_string(&desktop) {
+        let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with("Icon=")).collect();
+        let only_header = kept.iter().all(|l| l.trim().is_empty() || l.trim() == "[Desktop Entry]");
+        if only_header {
+            let _ = fs::remove_file(&desktop);
+        } else {
+            fs::write(&desktop, kept.join("\n") + "\n").map_err(|e| format!("Couldn't reset the folder icon: {e}"))?;
+        }
+    }
+    let _ = xattr::remove(path, "metadata::custom-icon");
+    Ok(())
+}
+
+pub fn choose_icon_file() -> Option<PathBuf> {
+    let output = if which("kdialog").is_some() {
+        Command::new("kdialog").args(["--getopenfilename", ".", "Images (*.png *.svg *.jpg *.jpeg *.webp)"]).output()
+    } else if which("zenity").is_some() {
+        Command::new("zenity").args(["--file-selection", "--title=Choose a folder icon", "--file-filter=Images | *.png *.svg *.jpg *.jpeg *.webp"]).output()
+    } else {
+        return None;
+    };
+    let out = output.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Immediate children of `dir`, largest first. Folder sizes include everything inside them.
+pub fn folder_usage(dir: &Path) -> Vec<(String, u64)> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = if path.is_dir() { total_size(std::slice::from_ref(&path)).0 } else { fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0) };
+        rows.push((name, size));
+    }
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    rows
 }
 
 /// Icon for the well-known user folders (works with localized and relocated XDG directories).
@@ -1166,7 +1273,17 @@ pub const TAG_PRESETS: [(&str, u32); 6] = [
 ];
 
 pub fn tag_color(tag: &str) -> u32 {
-    TAG_PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(tag)).map(|(_, c)| *c).unwrap_or(0x8b949e)
+    if let Some((_, color)) = TAG_PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(tag)) {
+        return *color;
+    }
+    const PALETTE: [u32; 6] = [0x4c8dff, 0xd97757, 0x3aa6a0, 0xc084fc, 0xd4a017, 0x6b8f71];
+    let hash = tag.bytes().fold(0u32, |h, b| h.wrapping_mul(33).wrapping_add(b as u32));
+    PALETTE[hash as usize % PALETTE.len()]
+}
+
+pub fn valid_tag_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !name.contains(',') && !name.contains('/') && name.chars().count() <= 40
 }
 
 pub fn read_tags(path: &Path) -> Vec<SharedString> {
@@ -1811,13 +1928,36 @@ pub fn transfer(items: &[PathBuf], dest_dir: &Path, cut: bool) -> Transfer {
     transfer_with(items, dest_dir, cut, Conflict::KeepBoth, &OpProgress::default())
 }
 
-/// Shared between the worker thread and the UI so progress can be drawn and the job cancelled.
-#[derive(Default)]
+/// Shared between the worker thread and the UI so progress can be drawn, paused, and cancelled.
 pub struct OpProgress {
     pub total: AtomicU64,
     pub done: AtomicU64,
     pub cancel: AtomicBool,
+    pub pause: AtomicBool,
     pub current: Mutex<String>,
+    started: Instant,
+    rate: Mutex<RateSample>,
+}
+
+struct RateSample {
+    at: Instant,
+    done: u64,
+    bps: f64,
+}
+
+impl Default for OpProgress {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            total: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            cancel: AtomicBool::new(false),
+            pause: AtomicBool::new(false),
+            current: Mutex::new(String::new()),
+            started: now,
+            rate: Mutex::new(RateSample { at: now, done: 0, bps: 0.0 }),
+        }
+    }
 }
 
 impl OpProgress {
@@ -1825,11 +1965,83 @@ impl OpProgress {
         let t = self.total.load(AtomicOrdering::Relaxed);
         if t == 0 { 0.0 } else { (self.done.load(AtomicOrdering::Relaxed) as f32 / t as f32).min(1.0) }
     }
+    pub fn bytes(&self) -> (u64, u64) {
+        (self.done.load(AtomicOrdering::Relaxed), self.total.load(AtomicOrdering::Relaxed))
+    }
+    /// Smoothed transfer rate in bytes per second. Zero until the copy has been running briefly.
+    pub fn bytes_per_sec(&self) -> f64 {
+        let done = self.done.load(AtomicOrdering::Relaxed);
+        let now = Instant::now();
+        let Ok(mut rate) = self.rate.lock() else { return 0.0 };
+        let dt = now.duration_since(rate.at).as_secs_f64();
+        if dt >= 0.25 {
+            let instant = done.saturating_sub(rate.done) as f64 / dt;
+            rate.bps = if rate.bps <= 0.0 { instant } else { rate.bps * 0.65 + instant * 0.35 };
+            rate.at = now;
+            rate.done = done;
+        }
+        if rate.bps > 0.0 {
+            rate.bps
+        } else {
+            let elapsed = now.duration_since(self.started).as_secs_f64();
+            if elapsed >= 0.2 && done > 0 { done as f64 / elapsed } else { 0.0 }
+        }
+    }
+    /// Percent, bytes done, speed, time remaining, and the file currently being copied or moved.
+    pub fn status_line(&self) -> String {
+        let (done, total) = self.bytes();
+        let current = self.current.lock().map(|c| c.clone()).unwrap_or_default();
+        let mut line = if self.paused() {
+            "Paused".to_string()
+        } else {
+            format!("{:.0}%", self.fraction() * 100.0)
+        };
+        if total > 0 {
+            line.push_str(&format!("   {} / {}", format_size(done), format_size(total)));
+        }
+        let speed = self.bytes_per_sec();
+        if !self.paused() && speed >= 1.0 {
+            line.push_str(&format!("   {}/s", format_size(speed.round() as u64)));
+            if total > done {
+                let secs = ((total - done) as f64 / speed).ceil() as u64;
+                line.push_str("   ");
+                line.push_str(&format_eta(secs));
+            }
+        }
+        if !current.is_empty() {
+            line.push_str("   ");
+            line.push_str(&current);
+        }
+        line
+    }
     pub fn cancelled(&self) -> bool {
         self.cancel.load(AtomicOrdering::Relaxed)
     }
+    pub fn paused(&self) -> bool {
+        self.pause.load(AtomicOrdering::Relaxed)
+    }
+    pub fn set_paused(&self, on: bool) {
+        self.pause.store(on, AtomicOrdering::Relaxed);
+    }
+    /// Blocks while the job is paused. Cancel still wins.
+    pub fn wait_if_paused(&self) -> bool {
+        while self.paused() && !self.cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        self.cancelled()
+    }
     fn add(&self, n: u64) {
         self.done.fetch_add(n, AtomicOrdering::Relaxed);
+    }
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s left")
+    } else if secs < 3600 {
+        format!("{}m {}s left", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m left", secs / 3600, (secs % 3600) / 60)
     }
 }
 
@@ -1860,7 +2072,7 @@ fn cancelled_err() -> io::Error {
 
 fn copy_file_chunked(src: &Path, dst: &Path, prog: &OpProgress) -> io::Result<()> {
     use std::io::{Read, Write};
-    if prog.cancelled() {
+    if prog.wait_if_paused() {
         return Err(cancelled_err());
     }
     // Write beside the destination and rename into place, so a cancel or crash never
@@ -1875,7 +2087,7 @@ fn copy_file_chunked(src: &Path, dst: &Path, prog: &OpProgress) -> io::Result<()
         let mut output = fs::File::create(&tmp)?;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
-            if prog.cancelled() {
+            if prog.wait_if_paused() {
                 return Err(cancelled_err());
             }
             let n = input.read(&mut buf)?;
@@ -1910,7 +2122,7 @@ fn copy_file_chunked(src: &Path, dst: &Path, prog: &OpProgress) -> io::Result<()
 
 /// Copies `src` to exactly `dst`. With `replace`, existing files are overwritten and folders merged.
 fn copy_with(src: &Path, dst: &Path, replace: bool, prog: &OpProgress, displaced: &mut Vec<Displaced>) -> io::Result<()> {
-    if prog.cancelled() {
+    if prog.wait_if_paused() {
         return Err(cancelled_err());
     }
     let meta = fs::symlink_metadata(src)?;
@@ -1983,7 +2195,7 @@ pub fn transfer_with(items: &[PathBuf], dest_dir: &Path, cut: bool, policy: Conf
     let mut created = Vec::new();
     let mut displaced = Vec::new();
     for src in items {
-        if prog.cancelled() {
+        if prog.wait_if_paused() {
             restore_missing_displaced(&displaced);
             return Transfer { pairs, created, displaced, error: None, cancelled: true };
         }
@@ -2080,6 +2292,132 @@ fn undo_copy(paths: &[PathBuf], displaced: &[Displaced]) -> Result<(), String> {
     }
     restore_displaced(displaced)?;
     Ok(())
+}
+
+fn redo_rename(from: &Path, to: &Path) -> Result<(), String> {
+    if path_present(to) {
+        return Err(format!("\"{}\" already exists", to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| to.display().to_string())));
+    }
+    fs::rename(from, to).map_err(|e| e.to_string())
+}
+
+/// Re-applies an action that Undo reversed. Replace operations get fresh displaced records
+/// so a later Undo can put the overwritten files back again.
+pub fn perform_redo(u: Undo) -> Result<(Undo, String), String> {
+    match u {
+        Undo::Rename { from, to } => {
+            redo_rename(&from, &to)?;
+            Ok((Undo::Rename { from, to }, "Redid rename".into()))
+        }
+        Undo::Renames(pairs) => {
+            for (from, to) in &pairs {
+                redo_rename(from, to)?;
+            }
+            Ok((Undo::Renames(pairs), "Redid rename".into()))
+        }
+        Undo::Moved(pairs) => {
+            for (src, dst) in &pairs {
+                if path_present(dst) {
+                    return Err(format!("\"{}\" already exists", dst.display()));
+                }
+                move_path(src, dst).map_err(|e| e.to_string())?;
+            }
+            Ok((Undo::Moved(pairs), "Redid move".into()))
+        }
+        Undo::MovedOver { pairs, .. } => {
+            let mut displaced = Vec::new();
+            for (src, dst) in &pairs {
+                if path_present(dst) {
+                    displace_existing(dst, &mut displaced).map_err(|e| e.to_string())?;
+                }
+                move_path(src, dst).map_err(|e| e.to_string())?;
+            }
+            Ok((Undo::MovedOver { pairs, displaced }, "Redid move".into()))
+        }
+        Undo::Copied(paths) => {
+            restore_from_trash(&paths)?;
+            Ok((Undo::Copied(paths), "Redid copy".into()))
+        }
+        Undo::CopiedOver { created, .. } => {
+            let mut displaced = Vec::new();
+            for p in &created {
+                if path_present(p) {
+                    displace_existing(p, &mut displaced).map_err(|e| e.to_string())?;
+                }
+            }
+            restore_from_trash(&created)?;
+            Ok((Undo::CopiedOver { created, displaced }, "Redid copy".into()))
+        }
+        Undo::Created(p) => {
+            restore_from_trash(std::slice::from_ref(&p))?;
+            Ok((Undo::Created(p), "Redid create".into()))
+        }
+        Undo::Trashed(paths) => {
+            for p in &paths {
+                if path_present(p) {
+                    trash::delete(p).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok((Undo::Trashed(paths), "Moved to Trash".into()))
+        }
+    }
+}
+
+/// Case-insensitive name match. `*` and `?` are wildcards; otherwise the pattern is a substring.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    let pat = pattern.to_lowercase();
+    let text = name.to_lowercase();
+    if !pat.contains('*') && !pat.contains('?') {
+        return text.contains(&pat);
+    }
+    glob_match(pat.as_bytes(), text.as_bytes())
+}
+
+fn glob_match(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut star_text) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star = Some(pi);
+            star_text = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            star_text += 1;
+            ti = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// True when both paths live on the same mounted filesystem.
+pub fn same_device(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => false,
+    }
+}
+
+/// Bytes still needed and free bytes when a copy (or a cross-device move) would not fit.
+pub fn copy_space_shortfall(items: &[PathBuf], dest: &Path, cut: bool) -> Option<(u64, u64)> {
+    if cut && items.iter().all(|p| same_device(p, dest)) {
+        return None;
+    }
+    let need = total_size(items).0;
+    let free = free_space(dest)?.0;
+    (need > free).then_some((need, free))
 }
 
 pub fn perform_undo(u: Undo) -> Result<String, String> {
@@ -2341,7 +2679,6 @@ pub fn search(root: PathBuf, kind: SearchKind, show_hidden: bool, show_tags: boo
                 let mut e = make_entry(path.clone(), meta, ft.is_symlink(), show_tags);
                 e.subtitle = path
                     .parent()
-                    .and_then(|p| p.strip_prefix(&root).ok())
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
                     .into();
@@ -2497,19 +2834,64 @@ pub fn first_tool(cands: &[&'static str]) -> Option<&'static str> {
     cands.iter().copied().find(|b| has_tool(b))
 }
 
-/// Useful MediaInfo rows: container, duration, resolution, codecs, frame rate, audio.
-pub fn mediainfo_rows(path: &Path) -> Vec<(String, String)> {
-    if !has_tool("mediainfo") {
-        return Vec::new();
+/// MediaInfo for Properties. Videos keep every General, Video and Audio field, in MediaInfo's order.
+#[derive(Clone, Default)]
+pub struct MediaDetails {
+    pub rows: Vec<(String, String)>,
+    pub sections: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl MediaDetails {
+    pub fn has_video(&self) -> bool {
+        self.sections.iter().any(|(title, _)| title == "Video" || title.starts_with("Video "))
     }
-    let mut rows = cmd_stdout(Command::new("mediainfo").arg(path)).map(|s| parse_mediainfo(&s)).unwrap_or_default();
+}
+
+pub fn mediainfo_details(path: &Path) -> MediaDetails {
+    if !has_tool("mediainfo") {
+        return MediaDetails::default();
+    }
+    let raw = cmd_stdout(Command::new("mediainfo").arg(path)).unwrap_or_default();
+    let mut rows = parse_mediainfo(&raw);
     if let Some(pix) = ffprobe_pix_fmt(path) {
         if !rows.iter().any(|(k, _)| k == "Pixel format") {
             let at = rows.iter().position(|(k, _)| k.starts_with("Video codec")).map(|i| i + 1).unwrap_or(rows.len());
             rows.insert(at, ("Pixel format".into(), pix));
         }
     }
-    rows
+    MediaDetails { rows, sections: parse_mediainfo_sections(&raw) }
+}
+
+/// Full MediaInfo sections, keeping each field in the order MediaInfo printed it.
+pub fn parse_mediainfo_sections(raw: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut sections = Vec::new();
+    let mut title = String::new();
+    let mut rows = Vec::new();
+    let flush = |title: &str, rows: &mut Vec<(String, String)>, sections: &mut Vec<(String, Vec<(String, String)>)>| {
+        if title.is_empty() || rows.is_empty() {
+            rows.clear();
+            return;
+        }
+        sections.push((title.to_string(), std::mem::take(rows)));
+    };
+    for line in raw.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() && !title.is_empty() {
+                rows.push((k.to_string(), v.to_string()));
+            }
+        } else {
+            flush(&title, &mut rows, &mut sections);
+            title = line.trim().to_string();
+        }
+    }
+    flush(&title, &mut rows, &mut sections);
+    sections
 }
 
 fn ffprobe_pix_fmt(path: &Path) -> Option<String> {
@@ -3481,6 +3863,98 @@ pub fn split_archive_member(path: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+pub fn archive_writable(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    [".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
+/// Copies `items` into `inner` inside `archive` and rewrites the archive.
+pub fn add_to_archive(archive: &Path, inner: &Path, items: &[PathBuf]) -> Result<(), String> {
+    if !archive_writable(archive) {
+        return Err("This archive can't be changed. Extract it first.".into());
+    }
+    let parent = archive.parent().ok_or("The archive has no folder.")?;
+    let stage = parent.join(format!(".kfiles-archive-{}", std::process::id()));
+    let packed = parent.join(format!(".kfiles-archive-out-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_file(&packed);
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    let result = (|| {
+        extract_into(archive, &stage)?;
+        let dest_dir = if inner.as_os_str().is_empty() { stage.clone() } else { stage.join(inner) };
+        fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+        for src in items {
+            if src == archive || archive.starts_with(src) {
+                return Err("Can't add an archive to itself.".into());
+            }
+            let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or("An item has no name.")?;
+            let is_dir = fs::symlink_metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+            let dest = unique_dest(&dest_dir, &name, is_dir);
+            copy_into_stage(src, &dest)?;
+        }
+        pack_stage(&stage, &packed, archive)?;
+        fs::rename(&packed, archive).map_err(|e| format!("Couldn't replace the archive: {e}"))?;
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_file(&packed);
+    result
+}
+
+fn copy_into_stage(src: &Path, dest: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_into_stage(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::copy(src, dest).map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn pack_stage(stage: &Path, out: &Path, original: &Path) -> Result<(), String> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(stage).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        names.push(entry.file_name());
+    }
+    if names.is_empty() {
+        return Err("The archive would be empty.".into());
+    }
+    let name = original.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let res = if name.ends_with(".7z") {
+        if which("7z").is_none() {
+            return Err("Install 7z to change this archive.".into());
+        }
+        run(Command::new("7z").arg("a").arg("-bd").arg(out).args(&names).current_dir(stage))
+    } else if name.ends_with(".tar") || name.ends_with(".tar.gz") || name.ends_with(".tgz") || name.ends_with(".tar.bz2") || name.ends_with(".tbz") || name.ends_with(".tbz2") || name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        if which("tar").is_none() {
+            return Err("Install tar to change this archive.".into());
+        }
+        let flag = if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+            "-czf"
+        } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz") || name.ends_with(".tbz2") {
+            "-cjf"
+        } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+            "-cJf"
+        } else {
+            "-cf"
+        };
+        run(Command::new("tar").arg(flag).arg(out).arg("-C").arg(stage).arg("--").args(&names))
+    } else if which("zip").is_some() {
+        run(Command::new("zip").arg("-r").arg("-q").arg(out).arg("--").args(&names).current_dir(stage))
+    } else if which("bsdtar").is_some() {
+        run(Command::new("bsdtar").arg("-a").arg("-cf").arg(out).arg("-C").arg(stage).arg("--").args(&names))
+    } else {
+        return Err("Install zip or bsdtar to change this archive.".into());
+    };
+    res.map_err(|e| format!("Couldn't update the archive: {e}"))
+}
+
 pub fn extract_archive_members(archive: &Path, members: &[PathBuf], dest: &Path) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     if members.is_empty() {
@@ -4289,6 +4763,7 @@ pub fn free_space(path: &Path) -> Option<(u64, u64)> {
     Some((st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn link_here(src: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "link".into());
     let dst = unique_dest(dest_dir, &format!("Link to {name}"), true);
@@ -4939,6 +5414,8 @@ mod tests {
         assert!(dest.join("tree/sub/x.txt").exists() && dest.join("tree/new.txt").exists());
         assert_eq!(p.total.load(AtomicOrdering::Relaxed), 700_002);
         assert_eq!(p.done.load(AtomicOrdering::Relaxed), 700_002);
+        assert_eq!(p.bytes(), (700_002, 700_002));
+        assert!(p.status_line().starts_with("100%"));
 
         // Moving with replace removes the sources.
         fs::write(d.join("m.txt"), "m").unwrap();
@@ -5362,6 +5839,12 @@ Bit depth                                : 32 bits
         assert_eq!(get("Audio codec"), Some("Opus"));
         assert_eq!(get("Sample rate"), Some("48.0 kHz"));
         assert_eq!(get("Bit depth"), Some("8 bits"));
+        let sections = parse_mediainfo_sections(raw);
+        assert_eq!(sections[0].0, "General");
+        assert_eq!(sections[0].1[0], ("Format".into(), "Matroska".into()));
+        assert_eq!(sections[1].0, "Video #1");
+        assert_eq!(sections[1].1.iter().find(|(k, _)| k == "Width").map(|(_, v)| v.as_str()), Some("1 920 pixels"));
+        assert_eq!(sections[2].0, "Audio #1");
     }
 
     #[test]
@@ -5401,6 +5884,49 @@ Bit depth                                : 32 bits
         assert!(svg_text_is_monochrome(action));
         assert!(!svg_text_is_monochrome(emblem));
         assert!(!svg_text_is_monochrome(terminal));
+    }
+
+    #[test]
+    fn custom_tags_and_folder_icons_and_archive_adds() {
+        assert!(valid_tag_name("Work"));
+        assert!(!valid_tag_name("") && !valid_tag_name("a,b"));
+        assert_ne!(tag_color("Work"), tag_color("Red"));
+
+        let d = tmpdir("folder-icon");
+        let folder = d.join("pics");
+        fs::create_dir(&folder).unwrap();
+        let icon = d.join("mark.png");
+        fs::write(&icon, b"not-a-real-png").unwrap();
+        set_folder_icon(&folder, &icon).unwrap();
+        assert!(folder_icon_spec(&folder).unwrap().ends_with("mark.png"));
+        clear_folder_icon(&folder).unwrap();
+        assert!(folder_icon_spec(&folder).is_none());
+
+        fs::write(folder.join("a.txt"), "aaaa").unwrap();
+        fs::write(d.join("b.txt"), "bb").unwrap();
+        let usage = folder_usage(&d);
+        assert!(usage.iter().any(|(name, size)| name == "pics" && *size == 4));
+
+        if has_tool("zip") || has_tool("bsdtar") {
+            let zip = compress_as(&[d.join("b.txt")], "zip").unwrap();
+            fs::write(d.join("c.txt"), "ccc").unwrap();
+            add_to_archive(&zip, Path::new(""), &[d.join("c.txt")]).unwrap();
+            let names = list_archive(&zip, Path::new(""), true).unwrap().into_iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+            assert!(names.iter().any(|n| n == "c.txt"), "{names:?}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn name_pattern_selects_globs_and_substrings() {
+        assert!(name_matches("*.mp4", "clip.MP4"));
+        assert!(name_matches("*.mp4", "holiday.mp4"));
+        assert!(!name_matches("*.mp4", "clip.mkv"));
+        assert!(name_matches("photo?.jpg", "photo1.jpg"));
+        assert!(!name_matches("photo?.jpg", "photo12.jpg"));
+        assert!(name_matches("report", "Q3-Report.pdf"));
+        assert!(!name_matches("", "anything"));
+        assert!(name_matches("*", "anything"));
     }
 }
 
