@@ -4,7 +4,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         mpsc::{self, Receiver, Sender},
         Mutex, OnceLock,
@@ -19,6 +18,7 @@ use zbus::{
     interface,
 };
 
+use crate::cmd::Command;
 use crate::fsops;
 
 const APP_BUS: &str = "org.kfiles.kfiles";

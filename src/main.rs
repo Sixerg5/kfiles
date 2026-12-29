@@ -1,9 +1,13 @@
 mod app;
+mod cmd;
 mod desktop;
 mod extras;
 mod fsops;
+mod journal;
 mod menu;
 mod model;
+mod servicemenu;
+mod shortcuts;
 mod textedit;
 mod theme;
 mod ui;
@@ -78,6 +82,96 @@ actions!(
     ]
 );
 
+fn key_of(cfg: &Config, id: &str, fallback: &'static str) -> &'static str {
+    let chosen = shortcuts::keys_for(&cfg.shortcuts, id);
+    if chosen == fallback {
+        fallback
+    } else {
+        Box::leak(chosen.into_boxed_str())
+    }
+}
+
+pub fn bind_app_keys(cx: &mut App, cfg: &Config) {
+    cx.clear_key_bindings();
+    let ctx = Some("KFiles && !Editing && !Dialog && !Menu");
+    let menu_ctx = Some("KFiles && Menu && !Editing && !Dialog");
+    macro_rules! k {
+        ($keys:expr, $action:expr) => {
+            KeyBinding::new($keys, $action, ctx)
+        };
+    }
+    cx.bind_keys([
+        k!("up", MoveUp),
+        k!("down", MoveDown),
+        k!("left", MoveLeft),
+        k!("right", MoveRight),
+        KeyBinding::new("up", MoveUp, menu_ctx),
+        KeyBinding::new("down", MoveDown, menu_ctx),
+        KeyBinding::new("left", MoveLeft, menu_ctx),
+        KeyBinding::new("right", MoveRight, menu_ctx),
+        KeyBinding::new(key_of(cfg, "open", "enter"), OpenSelected, menu_ctx),
+        k!("shift-up", ExtendUp),
+        k!("shift-down", ExtendDown),
+        k!("home", SelectFirst),
+        k!("end", SelectLast),
+        k!(key_of(cfg, "select_all", "ctrl-a"), SelectAll),
+        k!(key_of(cfg, "open", "enter"), OpenSelected),
+        KeyBinding::new("backspace", GoBack, Some("KFiles && !Editing && !Dialog && !TypeAhead && !Menu")),
+        k!(key_of(cfg, "back", "alt-left"), GoBack),
+        k!(key_of(cfg, "forward", "alt-right"), GoForward),
+        k!(key_of(cfg, "up", "alt-up"), GoUp),
+        k!(key_of(cfg, "refresh", "f5"), Refresh),
+        k!("ctrl-r", Refresh),
+        k!(key_of(cfg, "new_tab", "ctrl-t"), NewTab),
+        k!(key_of(cfg, "close_tab", "ctrl-w"), CloseTab),
+        k!("ctrl-tab", NextTab),
+        k!("ctrl-shift-tab", PrevTab),
+        k!(key_of(cfg, "hidden", "ctrl-h"), ToggleHidden),
+        k!(key_of(cfg, "trash", "delete"), TrashSelected),
+        k!(key_of(cfg, "delete", "shift-delete"), DeletePermanent),
+        k!(key_of(cfg, "cut", "ctrl-x"), Cut),
+        k!(key_of(cfg, "copy", "ctrl-c"), Copy),
+        k!(key_of(cfg, "paste", "ctrl-v"), Paste),
+        k!(key_of(cfg, "rename", "f2"), Rename),
+        k!(key_of(cfg, "new_folder", "ctrl-shift-n"), NewFolder),
+        k!(key_of(cfg, "new_file", "ctrl-alt-n"), NewFile),
+        k!(key_of(cfg, "undo", "ctrl-z"), Undo),
+        k!(key_of(cfg, "redo", "ctrl-shift-z"), Redo),
+        k!("ctrl-y", Redo),
+        k!(key_of(cfg, "properties", "alt-enter"), Properties),
+        k!(key_of(cfg, "address", "ctrl-l"), FocusAddress),
+        k!(key_of(cfg, "search", "ctrl-f"), FocusSearch),
+        k!("ctrl-e", FocusSearch),
+        k!("ctrl-shift-f", SearchContents),
+        k!("alt-p", TogglePreview),
+        k!(key_of(cfg, "split", "f3"), ToggleDual),
+        k!("tab", SwitchPane),
+        k!("alt-c", CopyToOther),
+        k!("alt-m", MoveToOther),
+        k!("ctrl-1", ViewDetails),
+        k!("ctrl-2", ViewGrid),
+        k!("ctrl-3", ViewColumns),
+        k!("ctrl-4", ViewList),
+        k!("ctrl-5", ViewCards),
+        k!("ctrl-6", ViewAdaptive),
+        k!("ctrl-shift-t", ReopenTab),
+        k!("ctrl-shift-e", SmartExtract),
+        KeyBinding::new("space", TogglePreview, Some("KFiles && !Editing && !Dialog && !TypeAhead && !Menu")),
+        k!(key_of(cfg, "palette", "ctrl-shift-p"), OpenPalette),
+        k!(key_of(cfg, "terminal", "f4"), OpenTerminal),
+        k!(key_of(cfg, "copy_path", "ctrl-shift-c"), CopyPath),
+        KeyBinding::new("escape", Escape, Some("KFiles && !Editing && !Dialog")),
+        k!("ctrl-=", ZoomIn),
+        k!("ctrl-+", ZoomIn),
+        k!("ctrl--", ZoomOut),
+        k!("ctrl-0", ZoomReset),
+        k!(key_of(cfg, "settings", "ctrl-,"), OpenSettings),
+        k!(key_of(cfg, "folders", "f7"), ToggleFolders),
+        k!(key_of(cfg, "preview", "f11"), TogglePreview),
+        KeyBinding::new(key_of(cfg, "quit", "ctrl-q"), Quit, None),
+    ]);
+}
+
 fn main() {
     fsops::init_icon_theme();
     let start_paths = fsops::startup_paths(std::env::args_os().skip(1));
@@ -99,76 +193,7 @@ fn main() {
         cx.set_reduce_motion(!animations);
         // Plain keys are disabled while a text field is being edited (context "Editing"),
         // so typing is delivered to the text field instead.
-        macro_rules! k {
-            ($keys:expr, $action:expr) => {
-                KeyBinding::new($keys, $action, Some("KFiles && !Editing && !Dialog"))
-            };
-        }
-        cx.bind_keys([
-            k!("up", MoveUp),
-            k!("down", MoveDown),
-            k!("left", MoveLeft),
-            k!("right", MoveRight),
-            k!("shift-up", ExtendUp),
-            k!("shift-down", ExtendDown),
-            k!("home", SelectFirst),
-            k!("end", SelectLast),
-            k!("ctrl-a", SelectAll),
-            k!("enter", OpenSelected),
-            KeyBinding::new("backspace", GoBack, Some("KFiles && !Editing && !Dialog && !TypeAhead")),
-            k!("alt-left", GoBack),
-            k!("alt-right", GoForward),
-            k!("alt-up", GoUp),
-            k!("f5", Refresh),
-            k!("ctrl-r", Refresh),
-            k!("ctrl-t", NewTab),
-            k!("ctrl-w", CloseTab),
-            k!("ctrl-tab", NextTab),
-            k!("ctrl-shift-tab", PrevTab),
-            k!("ctrl-h", ToggleHidden),
-            k!("delete", TrashSelected),
-            k!("shift-delete", DeletePermanent),
-            k!("ctrl-x", Cut),
-            k!("ctrl-c", Copy),
-            k!("ctrl-v", Paste),
-            k!("f2", Rename),
-            k!("ctrl-shift-n", NewFolder),
-            k!("ctrl-alt-n", NewFile),
-            k!("ctrl-z", Undo),
-            k!("ctrl-shift-z", Redo),
-            k!("ctrl-y", Redo),
-            k!("alt-enter", Properties),
-            k!("ctrl-l", FocusAddress),
-            k!("ctrl-f", FocusSearch),
-            k!("ctrl-e", FocusSearch),
-            k!("ctrl-shift-f", SearchContents),
-            k!("alt-p", TogglePreview),
-            k!("f3", ToggleDual),
-            k!("tab", SwitchPane),
-            k!("alt-c", CopyToOther),
-            k!("alt-m", MoveToOther),
-            k!("ctrl-1", ViewDetails),
-            k!("ctrl-2", ViewGrid),
-            k!("ctrl-3", ViewColumns),
-            k!("ctrl-4", ViewList),
-            k!("ctrl-5", ViewCards),
-            k!("ctrl-6", ViewAdaptive),
-            k!("ctrl-shift-t", ReopenTab),
-            k!("ctrl-shift-e", SmartExtract),
-            KeyBinding::new("space", TogglePreview, Some("KFiles && !Editing && !Dialog && !TypeAhead")),
-            k!("ctrl-shift-p", OpenPalette),
-            k!("f4", OpenTerminal),
-            k!("ctrl-shift-c", CopyPath),
-            k!("escape", Escape),
-            k!("ctrl-=", ZoomIn),
-            k!("ctrl-+", ZoomIn),
-            k!("ctrl--", ZoomOut),
-            k!("ctrl-0", ZoomReset),
-            k!("ctrl-,", OpenSettings),
-            k!("f7", ToggleFolders),
-            k!("f11", TogglePreview),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
+        bind_app_keys(cx, &startup);
         open_files_window(start_paths, background, cx);
         cx.activate(true);
     });
@@ -226,14 +251,14 @@ fn open_files_window_with(
                 close_view
                     .update(cx, |this, cx| {
                         if this.transfer_running() && !this.allow_close {
-                            this.dialog = Some(crate::model::Dialog::ConfirmQuitTransfer);
+                            this.set_dialog(crate::model::Dialog::ConfirmQuitTransfer);
                             cx.notify();
                             false
                         } else if this.allow_close || !this.cfg.confirm_close_tabs || this.tabs.len() <= 1 {
                             this.flush_save();
                             true
                         } else {
-                            this.dialog = Some(crate::model::Dialog::ConfirmClose);
+                            this.set_dialog(crate::model::Dialog::ConfirmClose);
                             cx.notify();
                             false
                         }

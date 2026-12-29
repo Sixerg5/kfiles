@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt, SpringAnimation, SpringConfig, ease_out_quint, pulsating_between,
-    AnyElement, deferred, rgba, canvas, ClickEvent, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, IntoElement,
+    AnyElement, AnyView, App, deferred, rgba, canvas, ClickEvent, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, IntoElement,
     Rgba,
     DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit, Point, Render,
     ScrollEvent, SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgb, uniform_list,
@@ -66,15 +66,18 @@ fn caret_at_x(window: &Window, text: &str, x: f32) -> usize {
         strikethrough: None,
     };
     let layout = window.text_system().layout_line(text, style.font_size.to_pixels(window.rem_size()), &[run], None);
-    let byte = layout.index_for_x(px(x)).unwrap_or(text.len()).min(text.len());
+    let mut byte = layout.index_for_x(px(x)).unwrap_or(text.len()).min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
     text[..byte].chars().count()
 }
 
 static EDIT_FIELD: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 
-fn textbuf_el(buf: &TextBuf, t: &Theme, window: &Window, scroll: f32, cx: &mut Context<FilesApp>) -> impl IntoElement {
+/// Shared single-line field: click to place the caret, drag to select, double-click a word.
+pub(crate) fn text_field(buf: &TextBuf, t: &Theme, scroll: f32, cx: &mut Context<FilesApp>) -> impl IntoElement {
     let (before, sel, after) = buf.parts();
-    let _ = window;
 
     let mut d = div().flex().flex_row().items_center().whitespace_nowrap().ml(px(-scroll)).child(before);
     if buf.has_selection() {
@@ -93,12 +96,29 @@ fn textbuf_el(buf: &TextBuf, t: &Theme, window: &Window, scroll: f32, cx: &mut C
                 let left = EDIT_FIELD.lock().ok().and_then(|g| *g).map(|(l, _)| l).unwrap_or(f32::from(ev.position.x));
                 let x = f32::from(ev.position.x) - left + this.edit_scroll;
                 let caret = caret_at_x(window, &this.edit_buf.text, x);
-                this.edit_buf.set_caret(caret, ev.modifiers.shift);
-                this.edit_drag = true;
+                if ev.click_count >= 3 {
+                    this.edit_buf.select_all();
+                    this.edit_drag = false;
+                } else if ev.click_count == 2 {
+                    this.edit_buf.select_word_at(caret);
+                    this.edit_drag = false;
+                } else {
+                    this.edit_buf.set_caret(caret, ev.modifiers.shift);
+                    this.edit_drag = true;
+                }
                 cx.stop_propagation();
                 cx.notify();
             }),
         )
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            if this.edit_drag && this.edit.is_some() {
+                let left = EDIT_FIELD.lock().ok().and_then(|g| *g).map(|(l, _)| l).unwrap_or(f32::from(ev.position.x));
+                let x = f32::from(ev.position.x) - left + this.edit_scroll;
+                let caret = caret_at_x(window, &this.edit_buf.text, x);
+                this.edit_buf.set_caret(caret, true);
+                cx.notify();
+            }
+        }))
         .child(
             canvas(
                 |_, _, _| (),
@@ -241,6 +261,7 @@ fn icon_button(t: Theme, alpha: f32, id: &'static str, icon: &str, fallback: &'s
         .rounded_lg()
         .when(!enabled, |d| d.opacity(0.35))
         .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(fill(t.hover, lift(alpha)))))
+        .tooltip(tip(fallback))
         .child(inner)
 }
 
@@ -265,22 +286,42 @@ fn cmd_button(t: Theme, alpha: f32, id: &'static str, icon: &str, label: &'stati
     d.child(label)
 }
 
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x2a2a2a))
+            .border_1()
+            .border_color(rgb(0x4a4a4a))
+            .text_sm()
+            .text_color(rgb(0xf2f2f2))
+            .child(self.0.clone())
+    }
+}
+
+fn tip(label: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| Tip(label.into())).into()
+}
+
 fn icon_cmd(t: Theme, alpha: f32, id: &'static str, icon: &str, fallback: &'static str, enabled: bool, active: bool) -> Stateful<Div> {
     let icon_el = icon_named(icon, 22., t.text).or_else(|| {
         (icon == "edit-rename").then(|| icon_named("document-edit", 22., t.text)).flatten()
     });
-    let missing = icon_el.is_none();
-    let inner = icon_el.unwrap_or_else(|| div().text_xs().px_1().child(fallback).into_any_element());
+    let inner = icon_el.unwrap_or_else(|| div().text_xs().child(fallback.chars().next().unwrap_or('•').to_string()).into_any_element());
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
         .flex_none()
-        .when(!missing, |d| d.w(px(34.)))
-        .when(missing, |d| d.min_w(px(34.)).px_1())
+        .w(px(34.))
         .h(px(34.))
         .rounded_lg()
+        .tooltip(tip(fallback))
         .when(!enabled, |d| d.opacity(0.38))
         .when(active, |d| d.bg(fill(t.selected, lift(alpha))))
         .when(enabled && !active, |d| d.cursor_pointer().hover(|s| s.bg(fill(t.hover, lift(alpha)))))
@@ -436,7 +477,7 @@ fn wire_entry(mut el: Stateful<Div>, ix: usize, e: &Entry, c: &RowCtx, cx: &mut 
                 this.row_consumed = true;
                 this.leave_fields(cx);
                 this.tab_mut().active_pane = pane_ix;
-                if !this.pane().selected.contains(&ix) {
+                if !this.pane().is_selected_ix(ix) {
                     this.pane_mut().select_only(ix);
                 }
                 this.update_preview();
@@ -501,88 +542,93 @@ fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
         if this.dialog.is_some() { return; }
         if this.menu.is_some() { this.menu_nav(MenuKey::Right, cx) } else { this.move_horizontal(1, cx) }
     }))
-    .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
-        if this.dialog.is_some() { this.confirm_dialog(cx); }
+    .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+        if this.dialog.is_some() { this.activate_dialog_button(window, cx); }
         else if this.menu.is_some() { this.menu_nav(MenuKey::Enter, cx) }
         else { this.open_selected(cx) }
     }))
-    .on_action(cx.listener(|this, _: &ExtendUp, _, cx| { if this.dialog.is_none() { this.move_vertical(-1, true, cx) } }))
-    .on_action(cx.listener(|this, _: &ExtendDown, _, cx| { if this.dialog.is_none() { this.move_vertical(1, true, cx) } }))
-    .on_action(cx.listener(|this, _: &SelectFirst, _, cx| { if this.dialog.is_none() { this.select_edge(false, cx) } }))
-    .on_action(cx.listener(|this, _: &SelectLast, _, cx| { if this.dialog.is_none() { this.select_edge(true, cx) } }))
-    .on_action(cx.listener(|this, _: &SelectAll, _, cx| { if this.dialog.is_none() { this.select_all(cx) } }))
-    .on_action(cx.listener(|this, _: &GoUp, _, cx| this.go_up(cx)))
+    .on_action(cx.listener(|this, _: &ExtendUp, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.move_vertical(-1, true, cx) } }))
+    .on_action(cx.listener(|this, _: &ExtendDown, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.move_vertical(1, true, cx) } }))
+    .on_action(cx.listener(|this, _: &SelectFirst, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.select_edge(false, cx) } }))
+    .on_action(cx.listener(|this, _: &SelectLast, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.select_edge(true, cx) } }))
+    .on_action(cx.listener(|this, _: &SelectAll, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.select_all(cx) } }))
+    .on_action(cx.listener(|this, _: &GoUp, _, cx| { if this.menu.is_none() { this.go_up(cx) } }))
     .on_action(cx.listener(|this, _: &GoBack, _, cx| {
-        if this.dialog.is_none() && !this.type_ahead_active() { this.go_back(cx) }
+        if this.dialog.is_none() && this.menu.is_none() && !this.type_ahead_active() { this.go_back(cx) }
     }))
-    .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
-    .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
-    .on_action(cx.listener(|this, _: &NewTab, _, cx| this.new_tab(cx)))
+    .on_action(cx.listener(|this, _: &GoForward, _, cx| { if this.menu.is_none() { this.go_forward(cx) } }))
+    .on_action(cx.listener(|this, _: &Refresh, _, cx| { if this.menu.is_none() { this.refresh(cx) } }))
+    .on_action(cx.listener(|this, _: &NewTab, _, cx| { if this.menu.is_none() { this.new_tab(cx) } }))
     .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+        if this.menu.is_some() { return; }
         let i = this.active;
         this.close_tab(i, cx)
     }))
     .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+        if this.menu.is_some() { return; }
         let n = this.tabs.len();
         this.switch_tab((this.active + 1) % n, cx)
     }))
     .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+        if this.menu.is_some() { return; }
         let n = this.tabs.len();
         this.switch_tab((this.active + n - 1) % n, cx)
     }))
-    .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.toggle_hidden(cx)))
-    .on_action(cx.listener(|this, _: &TrashSelected, _, cx| { if this.dialog.is_none() { this.trash_selected(cx) } }))
-    .on_action(cx.listener(|this, _: &DeletePermanent, _, cx| { if this.dialog.is_none() { this.ask_delete_permanent(cx) } }))
-    .on_action(cx.listener(|this, _: &Cut, _, cx| { if this.dialog.is_none() { this.copy_selection(true, cx) } }))
-    .on_action(cx.listener(|this, _: &Copy, _, cx| { if this.dialog.is_none() { this.copy_selection(false, cx) } }))
-    .on_action(cx.listener(|this, _: &Paste, _, cx| { if this.dialog.is_none() { this.paste(cx) } }))
-    .on_action(cx.listener(|this, _: &Rename, _, cx| { if this.dialog.is_none() { this.begin_rename(cx) } }))
-    .on_action(cx.listener(|this, _: &NewFolder, _, cx| this.new_item(NewKind::Folder, cx)))
-    .on_action(cx.listener(|this, _: &NewFile, _, cx| this.new_item(NewKind::File, cx)))
-    .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
-    .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
-    .on_action(cx.listener(|this, _: &Properties, _, cx| this.open_properties(cx)))
+    .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| { if this.menu.is_none() { this.toggle_hidden(cx) } }))
+    .on_action(cx.listener(|this, _: &TrashSelected, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.trash_selected(cx) } }))
+    .on_action(cx.listener(|this, _: &DeletePermanent, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.ask_delete_permanent(cx) } }))
+    .on_action(cx.listener(|this, _: &Cut, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.copy_selection(true, cx) } }))
+    .on_action(cx.listener(|this, _: &Copy, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.copy_selection(false, cx) } }))
+    .on_action(cx.listener(|this, _: &Paste, _, cx| { if this.menu.is_none() { this.paste(cx) } }))
+    .on_action(cx.listener(|this, _: &Rename, _, cx| { if this.dialog.is_none() && this.menu.is_none() { this.begin_rename(cx) } }))
+    .on_action(cx.listener(|this, _: &NewFolder, _, cx| { if this.menu.is_none() { this.new_item(NewKind::Folder, cx) } }))
+    .on_action(cx.listener(|this, _: &NewFile, _, cx| { if this.menu.is_none() { this.new_item(NewKind::File, cx) } }))
+    .on_action(cx.listener(|this, _: &Undo, _, cx| { if this.menu.is_none() { this.undo(cx) } }))
+    .on_action(cx.listener(|this, _: &Redo, _, cx| { if this.menu.is_none() { this.redo(cx) } }))
+    .on_action(cx.listener(|this, _: &Properties, _, cx| { if this.menu.is_none() { this.open_properties(cx) } }))
     .on_action(cx.listener(|this, _: &FocusAddress, _, cx| {
+        if this.menu.is_some() { return; }
         let p = if fsops::is_home_page(&this.pane().path) { String::new() } else { this.pane().display_path().display().to_string() };
         this.start_edit(Edit::Address, p, cx)
     }))
     .on_action(cx.listener(|this, _: &FocusSearch, _, cx| {
+        if this.menu.is_some() { return; }
         let f = this.pane().filter.clone();
         this.start_edit(Edit::Address, f, cx)
     }))
-    .on_action(cx.listener(|this, _: &SearchContents, _, cx| this.start_content_search(cx)))
+    .on_action(cx.listener(|this, _: &SearchContents, _, cx| { if this.menu.is_none() { this.start_content_search(cx) } }))
     .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
-        if this.dialog.is_none() && !this.type_ahead_active() { this.toggle_preview(cx) }
+        if this.dialog.is_none() && this.menu.is_none() && !this.type_ahead_active() { this.toggle_preview(cx) }
     }))
-    .on_action(cx.listener(|this, _: &ToggleDual, _, cx| this.toggle_dual(cx)))
-    .on_action(cx.listener(|this, _: &SwitchPane, _, cx| this.switch_pane(cx)))
-    .on_action(cx.listener(|this, _: &CopyToOther, _, cx| this.to_other_pane(false, cx)))
-    .on_action(cx.listener(|this, _: &MoveToOther, _, cx| this.to_other_pane(true, cx)))
-    .on_action(cx.listener(|this, _: &ViewDetails, _, cx| this.set_view(ViewMode::Details, cx)))
-    .on_action(cx.listener(|this, _: &ViewGrid, _, cx| this.set_view(ViewMode::Grid, cx)))
-    .on_action(cx.listener(|this, _: &ViewColumns, _, cx| this.set_view(ViewMode::Columns, cx)))
-    .on_action(cx.listener(|this, _: &ViewList, _, cx| this.set_view(ViewMode::List, cx)))
-    .on_action(cx.listener(|this, _: &ViewCards, _, cx| this.set_view(ViewMode::Cards, cx)))
-    .on_action(cx.listener(|this, _: &ViewAdaptive, _, cx| this.set_view(ViewMode::Adaptive, cx)))
-    .on_action(cx.listener(|this, _: &ReopenTab, _, cx| this.reopen_tab(cx)))
-    .on_action(cx.listener(|this, _: &SmartExtract, _, cx| this.smart_extract(cx)))
-    .on_action(cx.listener(|this, _: &OpenPalette, _, cx| this.open_palette(cx)))
-    .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| this.open_terminal(cx)))
-    .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(cx)))
+    .on_action(cx.listener(|this, _: &ToggleDual, _, cx| { if this.menu.is_none() { this.toggle_dual(cx) } }))
+    .on_action(cx.listener(|this, _: &SwitchPane, _, cx| { if this.menu.is_none() { this.switch_pane(cx) } }))
+    .on_action(cx.listener(|this, _: &CopyToOther, _, cx| { if this.menu.is_none() { this.to_other_pane(false, cx) } }))
+    .on_action(cx.listener(|this, _: &MoveToOther, _, cx| { if this.menu.is_none() { this.to_other_pane(true, cx) } }))
+    .on_action(cx.listener(|this, _: &ViewDetails, _, cx| { if this.menu.is_none() { this.set_view(ViewMode::Details, cx) } }))
+    .on_action(cx.listener(|this, _: &ViewGrid, _, cx| { if this.menu.is_none() { this.set_view(ViewMode::Grid, cx) } }))
+    .on_action(cx.listener(|this, _: &ViewColumns, _, cx| { if this.menu.is_none() { this.set_view(ViewMode::Columns, cx) } }))
+    .on_action(cx.listener(|this, _: &ViewList, _, cx| { if this.menu.is_none() { this.set_view(ViewMode::List, cx) } }))
+    .on_action(cx.listener(|this, _: &ViewCards, _, cx| { if this.menu.is_none() { this.set_view(ViewMode::Cards, cx) } }))
+    .on_action(cx.listener(|this, _: &ViewAdaptive, _, cx| { if this.menu.is_none() { this.set_view(ViewMode::Adaptive, cx) } }))
+    .on_action(cx.listener(|this, _: &ReopenTab, _, cx| { if this.menu.is_none() { this.reopen_tab(cx) } }))
+    .on_action(cx.listener(|this, _: &SmartExtract, _, cx| { if this.menu.is_none() { this.smart_extract(cx) } }))
+    .on_action(cx.listener(|this, _: &OpenPalette, _, cx| { if this.menu.is_none() { this.open_palette(cx) } }))
+    .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| { if this.menu.is_none() { this.open_terminal(cx) } }))
+    .on_action(cx.listener(|this, _: &CopyPath, _, cx| { if this.menu.is_none() { this.copy_path(cx) } }))
     .on_action(cx.listener(|this, _: &Escape, _, cx| this.on_escape(cx)))
-    .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(1, cx)))
-    .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(-1, cx)))
-    .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_reset(cx)))
+    .on_action(cx.listener(|this, _: &ZoomIn, _, cx| { if this.menu.is_none() { this.zoom(1, cx) } }))
+    .on_action(cx.listener(|this, _: &ZoomOut, _, cx| { if this.menu.is_none() { this.zoom(-1, cx) } }))
+    .on_action(cx.listener(|this, _: &ZoomReset, _, cx| { if this.menu.is_none() { this.zoom_reset(cx) } }))
     .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
     .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-        this.dialog = if matches!(this.dialog.as_ref(), Some(Dialog::Settings)) {
-            None
+        if matches!(this.dialog.as_ref(), Some(Dialog::Settings)) {
+            this.dialog = None;
         } else {
-            Some(Dialog::Settings)
-        };
+            this.set_dialog(Dialog::Settings);
+        }
         cx.notify();
     }))
-    .on_action(cx.listener(|this, _: &ToggleFolders, _, cx| this.run_menu_action(MenuAction::ToggleFoldersPanel, cx)))
+    .on_action(cx.listener(|this, _: &ToggleFolders, _, cx| { if this.menu.is_none() { this.run_menu_action(MenuAction::ToggleFoldersPanel, cx) } }))
 }
 
 impl Render for FilesApp {
@@ -687,15 +733,16 @@ impl Render for FilesApp {
         }
 
         let root = div()
-            .key_context(match (self.edit.is_some(), self.dialog.is_some(), self.type_ahead_active()) {
-                (true, true, _) => "KFiles Editing Dialog",
-                (true, false, _) => "KFiles Editing",
-                (false, true, _) => "KFiles Dialog",
-                (false, false, true) => "KFiles TypeAhead",
-                (false, false, false) => "KFiles",
+            .key_context(match (self.edit.is_some(), self.dialog.is_some(), self.menu.is_some(), self.type_ahead_active()) {
+                (true, true, _, _) => "KFiles Editing Dialog",
+                (true, false, _, _) => "KFiles Editing",
+                (false, true, _, _) => "KFiles Dialog",
+                (false, false, true, _) => "KFiles Menu",
+                (false, false, false, true) => "KFiles TypeAhead",
+                (false, false, false, false) => "KFiles",
             })
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| this.on_key(ev, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -881,7 +928,7 @@ impl FilesApp {
 
     // ----- toolbar: nav buttons, breadcrumbs, search --------------------------------------------
 
-    pub fn render_toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_toolbar(&mut self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let pane = self.pane();
         let can_back = !pane.back.is_empty();
@@ -956,7 +1003,7 @@ impl FilesApp {
                         .px_2()
                         .child(icon_named("edit-find", 18., t.dim).unwrap_or_else(|| div().text_color(rgb(t.dim)).child("⌕").into_any_element())),
                 )
-                .child(div().flex_1().px_2().child(textbuf_el(&self.edit_buf, &t, window, self.edit_scroll, cx)))
+                .child(div().flex_1().px_2().child(text_field(&self.edit_buf, &t, self.edit_scroll, cx)))
                 .when(self.edit_buf.text.is_empty(), |d| {
                     d.child(div().absolute().left(px(32.)).text_color(rgb(t.dim)).child("Path, smb://, search, ?contents, or > command"))
                 });
@@ -1217,15 +1264,15 @@ impl FilesApp {
             .child(div().flex_1())
             .child(
                 tool_cluster(t, a)
-                    .child(icon_cmd(t, a, "c-pal", "system-run", "Pal", true, false).on_click(cx.listener(|this, _, _, cx| this.open_palette(cx))))
-                    .child(icon_cmd(t, a, "c-term", "utilities-terminal", "Term", true, false).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))))
-                    .child(icon_cmd(t, a, "c-dual", "view-split-left-right", "Split", true, dual).on_click(cx.listener(|this, _, _, cx| this.toggle_dual(cx))))
-                    .child(icon_cmd(t, a, "c-conf", "configure", "Set", true, matches!(self.dialog.as_ref(), Some(Dialog::Settings))).on_click(cx.listener(|this, _, _, cx| {
-                        this.dialog = if matches!(this.dialog.as_ref(), Some(Dialog::Settings)) {
-                            None
+                    .child(icon_cmd(t, a, "c-pal", "system-run", "Command palette", true, false).on_click(cx.listener(|this, _, _, cx| this.open_palette(cx))))
+                    .child(icon_cmd(t, a, "c-term", "utilities-terminal", "Terminal", true, false).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))))
+                    .child(icon_cmd(t, a, "c-dual", "view-split-left-right", "Split view", true, dual).on_click(cx.listener(|this, _, _, cx| this.toggle_dual(cx))))
+                    .child(icon_cmd(t, a, "c-conf", "configure", "Settings", true, matches!(self.dialog.as_ref(), Some(Dialog::Settings))).on_click(cx.listener(|this, _, _, cx| {
+                        if matches!(this.dialog.as_ref(), Some(Dialog::Settings)) {
+                            this.dialog = None;
                         } else {
-                            Some(Dialog::Settings)
-                        };
+                            this.set_dialog(Dialog::Settings);
+                        }
                         cx.notify();
                     }))),
             )
@@ -1831,8 +1878,8 @@ impl FilesApp {
         RowCtx {
             t: this.theme,
             pane_ix,
-            selected: pane.selected.contains(&ix),
-            cursor: tab.active_pane == pane_ix && pane.cursor == Some(ix),
+            selected: pane.is_selected_ix(ix),
+            cursor: tab.active_pane == pane_ix && pane.cursor.as_ref() == Some(&e.path),
             cut: matches!(&this.clipboard, Some((p, true)) if p.contains(&e.path)),
             rename: match &this.edit {
                 Some(Edit::Rename { path }) if *path == e.path => Some(this.edit_buf.clone()),
@@ -2398,12 +2445,12 @@ impl FilesApp {
 // Rows and cells
 // ----------------------------------------------------------------------------------------------
 
-fn details_row(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn details_row(ix: usize, e: &Entry, c: &RowCtx, _window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let mut name = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden();
     if let Some(buf) = &c.rename {
         name = name.child(
-            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx)),
+            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(text_field(buf, &t, c.edit_scroll, cx)),
         );
     } else {
         name = name.child(div().truncate().child(c.display_name.clone()));
@@ -2489,10 +2536,10 @@ fn select_box(ix: usize, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div
         }))
 }
 
-fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, _window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let label = if let Some(buf) = &c.rename {
-        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx))
+        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(text_field(buf, &t, c.edit_scroll, cx))
     } else {
         // Two fixed lines (no wrapping, so nothing can spill out); the extension always stays visible.
         let pad = c.density.tile_pad();
@@ -2560,10 +2607,10 @@ fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context
     wire_entry(cell, ix, e, c, cx)
 }
 
-fn card_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn card_cell(ix: usize, e: &Entry, c: &RowCtx, _window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let label = if let Some(buf) = &c.rename {
-        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx))
+        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(text_field(buf, &t, c.edit_scroll, cx))
     } else {
         div().w_full().truncate().text_center().child(c.display_name.clone())
     };
@@ -2622,12 +2669,12 @@ fn card_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context
     wire_entry(cell, ix, e, c, cx)
 }
 
-fn list_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn list_cell(ix: usize, e: &Entry, c: &RowCtx, _window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let mut name = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden();
     if let Some(buf) = &c.rename {
         name = name.child(
-            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx)),
+            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(text_field(buf, &t, c.edit_scroll, cx)),
         );
     } else {
         name = name.child(div().truncate().child(c.display_name.clone()));
@@ -3219,7 +3266,7 @@ impl FilesApp {
         Some(deferred(list).with_priority(20).into_any_element())
     }
 
-    pub fn render_palette(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_palette(&mut self, _window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let omnibar_cmds = matches!(self.edit, Some(Edit::Address)) && self.edit_buf.text.trim_start().starts_with('>');
         if !matches!(self.edit, Some(Edit::Palette)) && !omnibar_cmds {
             return None;
@@ -3279,7 +3326,7 @@ impl FilesApp {
                     .border_b_1()
                     .border_color(rgb(t.border))
                     .children(icon_named("system-run", 18., t.text))
-                    .child(div().flex_1().child(textbuf_el(&self.edit_buf, &t, window, self.edit_scroll, cx))),
+                    .child(div().flex_1().child(text_field(&self.edit_buf, &t, self.edit_scroll, cx))),
             )
             .child(list);
         Some(
@@ -3313,10 +3360,10 @@ impl FilesApp {
     }
 }
 
-fn column_row(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn column_row(ix: usize, e: &Entry, c: &RowCtx, _window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let name = if let Some(buf) = &c.rename {
-        div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx))
+        div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(text_field(buf, &t, c.edit_scroll, cx))
     } else {
         let mut n = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden().child(div().truncate().child(c.display_name.clone()));
         if c.searching && !e.subtitle.is_empty() {

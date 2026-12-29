@@ -1,6 +1,6 @@
 //! Data model: panes, tabs, menus, dialogs, drag payload and persisted settings.
 
-use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
+use std::{collections::{BTreeSet, HashMap}, fs, path::{Path, PathBuf}, sync::Arc};
 
 use gpui::{
     Context, IntoElement, Pixels, Point, Render, SharedString, UniformListScrollHandle, Window, div, prelude::*, px,
@@ -313,9 +313,10 @@ pub struct Pane {
     pub filter: String,
     /// Narrows the current folder to folders, images, or videos.
     pub type_filter: TypeFilter,
-    pub selected: BTreeSet<usize>,
-    pub anchor: Option<usize>,
-    pub cursor: Option<usize>,
+    /// Selected files, keyed by path so a refresh or filter cannot point at a different row.
+    pub selected: BTreeSet<PathBuf>,
+    pub anchor: Option<PathBuf>,
+    pub cursor: Option<PathBuf>,
     pub scroll: UniformListScrollHandle,
     pub error: Option<SharedString>,
     pub search: Option<SearchInfo>,
@@ -373,12 +374,11 @@ impl Pane {
         if self.search.is_some() {
             return;
         }
-        let keep = self.selected_paths();
-        let cursor = self.cursor.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
         if fsops::is_home_page(&self.path) {
             self.all.clear();
             self.entries.clear();
-            self.selected.clear();
+            self.clear_selection();
+            self.cursor = None;
             self.error = None;
             return;
         }
@@ -395,11 +395,15 @@ impl Pane {
                 }
             }
             self.rebuild(o);
-            self.select_paths_quietly(&keep);
-            self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
+            self.prune_missing_selection();
             return;
         }
-        match fsops::read_dir(&self.path, o.show_hidden, o.show_tags) {
+        let listed = if self.in_trash() {
+            Ok(fsops::list_trash())
+        } else {
+            fsops::read_dir(&self.path, o.show_hidden, o.show_tags)
+        };
+        match listed {
             Ok(mut entries) => {
                 fsops::sort(&mut entries, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
                 if self.in_trash() {
@@ -420,12 +424,10 @@ impl Pane {
             }
         }
         self.rebuild(o);
-        self.select_paths_quietly(&keep);
-        self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.prune_missing_selection();
     }
 
     pub fn resort(&mut self, o: &ViewOpts) {
-        let keep = self.selected_paths();
         fsops::sort(&mut self.all, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
         if self.search.is_some() {
             fsops::sort(&mut self.entries, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
@@ -433,13 +435,11 @@ impl Pane {
         } else {
             self.rebuild(o);
         }
-        self.select_paths_quietly(&keep);
+        self.prune_missing_selection();
     }
 
     /// Recomputes `entries` from `all` and the quick filter (not used while showing search results).
     pub fn rebuild(&mut self, o: &ViewOpts) {
-        let keep = self.selected_paths();
-        let cursor = self.cursor.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
         let q = self.filter.to_lowercase();
         self.entries = self
             .all
@@ -448,8 +448,6 @@ impl Pane {
             .cloned()
             .collect();
         self.rebuild_visual(o.group_by, self.list_cols.max(1));
-        self.select_paths_quietly(&keep);
-        self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
     }
 
     pub fn rebuild_visual(&mut self, group_by: GroupBy, cols: usize) {
@@ -492,12 +490,40 @@ impl Pane {
             .unwrap_or(0)
     }
 
+    pub fn path_at(&self, ix: usize) -> Option<PathBuf> {
+        self.entries.get(ix).map(|e| e.path.clone())
+    }
+
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.entries.iter().position(|e| e.path == path)
+    }
+
+    pub fn cursor_index(&self) -> Option<usize> {
+        self.cursor.as_ref().and_then(|p| self.index_of(p))
+    }
+
+    pub fn is_selected_ix(&self, ix: usize) -> bool {
+        self.entries.get(ix).is_some_and(|e| self.selected.contains(&e.path))
+    }
+
+    /// Drops paths that disappeared from the listing. Filtered-out files stay selected.
+    pub fn prune_missing_selection(&mut self) {
+        let listed: BTreeSet<PathBuf> = self.entries.iter().chain(self.all.iter()).map(|e| e.path.clone()).collect();
+        self.selected.retain(|p| listed.contains(p));
+        if self.cursor.as_ref().is_some_and(|p| !listed.contains(p)) {
+            self.cursor = None;
+        }
+        if self.anchor.as_ref().is_some_and(|p| !listed.contains(p)) {
+            self.anchor = None;
+        }
+    }
+
     pub fn selected_paths(&self) -> Vec<PathBuf> {
-        self.selected.iter().filter_map(|i| self.entries.get(*i)).map(|e| e.path.clone()).collect()
+        self.entries.iter().filter(|e| self.selected.contains(&e.path)).map(|e| e.path.clone()).collect()
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
-        self.selected.iter().filter_map(|i| self.entries.get(*i)).collect()
+        self.entries.iter().filter(|e| self.selected.contains(&e.path)).collect()
     }
 
     pub fn select_paths(&mut self, paths: &[PathBuf]) {
@@ -510,32 +536,64 @@ impl Pane {
     }
 
     fn select_paths_with_scroll(&mut self, paths: &[PathBuf], scroll: bool) {
-        self.selected = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| paths.contains(&e.path))
-            .map(|(i, _)| i)
-            .collect();
-        if let Some(first) = self.selected.iter().next().copied() {
-            self.anchor = Some(first);
+        self.selected = paths.iter().cloned().collect();
+        self.prune_missing_selection();
+        if let Some(first) = self.selected_paths().into_iter().next() {
+            let ix = self.index_of(&first);
+            self.anchor = Some(first.clone());
             self.cursor = Some(first);
             if scroll {
-                self.scroll.scroll_to_item(self.visual_row_of(first), gpui::ScrollStrategy::Nearest);
+                if let Some(ix) = ix {
+                    self.scroll.scroll_to_item(self.visual_row_of(ix), gpui::ScrollStrategy::Nearest);
+                }
             }
         } else {
             self.anchor = None;
-            if self.cursor.is_some_and(|i| i >= self.entries.len()) {
-                self.cursor = None;
-            }
         }
     }
 
     pub fn select_only(&mut self, ix: usize) {
+        let Some(path) = self.path_at(ix) else { return };
         self.selected.clear();
-        self.selected.insert(ix);
-        self.anchor = Some(ix);
-        self.cursor = Some(ix);
+        self.selected.insert(path.clone());
+        self.anchor = Some(path.clone());
+        self.cursor = Some(path);
+    }
+
+    pub fn toggle_ix(&mut self, ix: usize) {
+        let Some(path) = self.path_at(ix) else { return };
+        if !self.selected.remove(&path) {
+            self.selected.insert(path.clone());
+        }
+        self.anchor = Some(path.clone());
+        self.cursor = Some(path);
+    }
+
+    pub fn select_range(&mut self, from: usize, to: usize, additive: bool) {
+        if !additive {
+            self.selected.clear();
+        }
+        let (a, b) = (from.min(to), from.max(to));
+        for i in a..=b {
+            if let Some(path) = self.path_at(i) {
+                self.selected.insert(path);
+            }
+        }
+        if let Some(path) = self.path_at(to) {
+            self.cursor = Some(path);
+        }
+    }
+
+    pub fn select_all_visible(&mut self) {
+        self.selected = self.entries.iter().map(|e| e.path.clone()).collect();
+    }
+
+    pub fn invert_visible(&mut self) {
+        for e in &self.entries {
+            if !self.selected.remove(&e.path) {
+                self.selected.insert(e.path.clone());
+            }
+        }
     }
 
     pub fn clear_selection(&mut self) {
@@ -553,7 +611,7 @@ pub struct RubberBand {
     pub y1: f32,
     pub additive: bool,
     pub dragged: bool,
-    pub base: BTreeSet<usize>,
+    pub base: BTreeSet<PathBuf>,
 }
 
 pub struct Tab {
@@ -579,6 +637,7 @@ pub enum Edit {
     BulkPattern,
     TagName,
     SelectPattern,
+    SettingsSearch,
 }
 
 #[derive(Clone)]
@@ -628,7 +687,9 @@ pub enum MenuAction {
     SetFolderIcon,
     ClearFolderIcon,
     Restore,
+    RestoreTo,
     EmptyTrash,
+    Service(Arc<crate::servicemenu::ServiceAction>),
     SortBy(SortKey),
     SortAsc(bool),
     ToggleFoldersFirst,
@@ -777,6 +838,10 @@ pub enum Dialog {
     ConfirmClose,
     ConfirmQuitTransfer,
     Conflict { items: Vec<PathBuf>, dest: PathBuf, cut: bool, names: Vec<String> },
+    MergeReview { items: Vec<PathBuf>, dest: PathBuf, cut: bool, rows: Vec<crate::fsops::MergeRow> },
+    JournalRecover { path: PathBuf, summary: String },
+    UpdateArchive { archive: PathBuf, member: PathBuf, cache: PathBuf },
+    RestoreTo { ids: Vec<PathBuf>, dest: PathBuf, folders: Vec<(String, PathBuf)> },
     PickFolder {
         title: String,
         dest: PathBuf,
@@ -1008,6 +1073,10 @@ pub struct Config {
     pub ui_text: u32,
     /// Ask Replace, Keep both or Skip when a copy would overwrite. On by default.
     pub confirm_replace: bool,
+    /// Hash each copied file and compare it with the source.
+    pub verify_copy: bool,
+    /// Shortcut id -> GPUI key binding.
+    pub shortcuts: HashMap<String, String>,
     /// Middle-click a folder to open it in a new tab. On by default.
     pub middle_click_tab: bool,
     pub preferred_terminal: String,
@@ -1164,6 +1233,8 @@ impl Config {
             grid_sizes: false,
             ui_text: UI_TEXT_DEFAULT,
             confirm_replace: true,
+            verify_copy: false,
+            shortcuts: HashMap::new(),
             middle_click_tab: true,
             preferred_terminal: String::new(),
             preferred_editor: String::new(),
@@ -1355,6 +1426,14 @@ impl Config {
                 "grid_sizes" => cfg.grid_sizes = on,
                 "ui_text" => cfg.ui_text = v.parse().unwrap_or(UI_TEXT_DEFAULT).clamp(UI_TEXT_MIN, UI_TEXT_MAX),
                 "confirm_replace" => cfg.confirm_replace = on,
+                "verify_copy" => cfg.verify_copy = on,
+                "shortcut" => {
+                    if let Some((id, keys)) = v.split_once(':') {
+                        if !id.is_empty() && !keys.is_empty() {
+                            cfg.shortcuts.insert(id.to_string(), keys.to_string());
+                        }
+                    }
+                }
                 "middle_click_tab" => cfg.middle_click_tab = on,
                 "preferred_terminal" => cfg.preferred_terminal = v.to_string(),
                 "preferred_editor" => cfg.preferred_editor = v.to_string(),
@@ -1583,6 +1662,10 @@ impl Config {
             self.preferred_terminal,
             self.preferred_editor,
         ));
+        s.push_str(&format!("verify_copy={}\n", b(self.verify_copy)));
+        for (id, keys) in &self.shortcuts {
+            s.push_str(&format!("shortcut={id}:{keys}\n"));
+        }
         if let (Some(x), Some(y), Some(w), Some(h)) = (self.win_x, self.win_y, self.win_w, self.win_h) {
             s.push_str(&format!("win_x={x}\nwin_y={y}\nwin_w={w}\nwin_h={h}\n"));
         }
@@ -1759,6 +1842,7 @@ mod tests {
                 subtitle: "".into(),
                 origin: "".into(),
                 deleted: None,
+                trash_id: None,
                 hidden: false,
                 lname: format!("f{i}"),
             })
@@ -1768,5 +1852,73 @@ mod tests {
         assert_eq!(pane.visual_row_of(0), 0);
         assert_eq!(pane.visual_row_of(7), 2);
         assert_eq!(pane.visual_row_of(9), 3);
+    }
+
+    fn dummy_entry(name: &str) -> crate::fsops::Entry {
+        crate::fsops::Entry {
+            name: name.into(),
+            path: std::path::PathBuf::from(format!("/tmp/{name}")),
+            is_dir: false,
+            is_symlink: false,
+            size: 1,
+            modified: None,
+            created: None,
+            accessed: None,
+            rating: 0,
+            comment: "".into(),
+            kind: "file".into(),
+            size_text: "1 B".into(),
+            date_text: "".into(),
+            icon: None,
+            thumb: None,
+            folder_previews: Vec::new(),
+            is_image: false,
+            thumb_kind: None,
+            tags: Vec::new(),
+            subtitle: "".into(),
+            origin: "".into(),
+            deleted: None,
+            trash_id: None,
+            hidden: false,
+            lname: name.to_lowercase(),
+        }
+    }
+
+    fn test_opts() -> ViewOpts {
+        ViewOpts {
+            show_hidden: true,
+            sort_key: SortKey::Name,
+            sort_asc: true,
+            folders_first: true,
+            hidden_last: false,
+            show_tags: false,
+            group_by: GroupBy::None,
+        }
+    }
+
+    #[test]
+    fn selection_follows_paths_through_filter_and_reorder() {
+        let mut pane = Pane::new(std::path::PathBuf::from("/tmp"));
+        pane.all = vec![dummy_entry("alpha.txt"), dummy_entry("beta.txt"), dummy_entry("gamma.txt")];
+        pane.entries = pane.all.clone();
+        pane.select_only(1);
+        assert_eq!(pane.selected_paths(), vec![std::path::PathBuf::from("/tmp/beta.txt")]);
+
+        pane.filter = "gamma".into();
+        pane.rebuild(&test_opts());
+        assert_eq!(pane.entries.len(), 1);
+        assert!(pane.selected.contains(&std::path::PathBuf::from("/tmp/beta.txt")));
+        assert!(pane.selected_paths().is_empty());
+
+        pane.filter.clear();
+        pane.rebuild(&test_opts());
+        assert_eq!(pane.selected_paths(), vec![std::path::PathBuf::from("/tmp/beta.txt")]);
+        assert_eq!(pane.cursor.as_deref(), Some(std::path::Path::new("/tmp/beta.txt")));
+
+        pane.all.reverse();
+        pane.rebuild(&test_opts());
+        assert_eq!(pane.entries[0].name.to_string(), "gamma.txt");
+        assert_eq!(pane.selected_paths(), vec![std::path::PathBuf::from("/tmp/beta.txt")]);
+        assert_eq!(pane.cursor_index(), Some(1));
     }
 }

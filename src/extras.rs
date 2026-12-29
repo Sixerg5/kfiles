@@ -421,6 +421,7 @@ impl FilesApp {
 
     pub fn after_cfg_change(&mut self, cx: &mut Context<Self>) {
         self.cfg.save();
+        crate::bind_app_keys(cx, &self.cfg);
         crate::desktop::sync_default_file_manager(self.cfg.default_file_manager);
         let (theme, font) = Theme::load(self.cfg.theme);
         self.theme = theme;
@@ -512,7 +513,7 @@ impl FilesApp {
             .iter()
             .map(|e| fsops::display_name(&e.name, e.is_dir, show_ext).to_lowercase())
             .collect();
-        let found = type_ahead_find(&names, self.pane().cursor, q, from_next);
+        let found = type_ahead_find(&names, self.pane().cursor_index(), q, from_next);
         let Some(ix) = found else { return };
         let p = self.pane_mut();
         p.rebuild_visual(group, cols);
@@ -551,7 +552,7 @@ impl FilesApp {
             .map(|rd| {
                 rd.flatten()
                     .filter(|e| e.path().is_dir())
-                    .filter(|e| show_hidden || !e.file_name().to_string_lossy().starts_with('.'))
+                    .filter(|e| show_hidden || !crate::fsops::hidden_name(&e.file_name()))
                     .map(|e| (SharedString::from(e.file_name().to_string_lossy().into_owned()), e.path()))
                     .collect()
             })

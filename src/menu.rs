@@ -1,10 +1,10 @@
 //! Context menus (Dolphin-style, with submenus), command-bar dropdowns and modal dialogs.
 
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::{cell::Cell, path::{Path, PathBuf}, sync::Arc};
 
 use gpui::{
     Animation, AnimationExt, SpringAnimation, SpringConfig, ease_out_quint,
-    AnyElement, Context, Div, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window, anchored,
+    AnyElement, Context, Div, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window,
     deferred, div, img, prelude::*, px, relative, rgb, rgba,
 };
 
@@ -12,38 +12,13 @@ use crate::app::{FilesApp, plural};
 use crate::fsops::{self, Conflict, SortKey};
 use crate::model::*;
 use crate::theme::{Theme, ThemeMode, mix, on_accent, wash};
+use crate::ui::text_field;
 
 const MENU_W: f32 = 312.0;
 
-const SHORTCUTS: &[(&str, &str)] = &[
-    ("Open", "Enter"),
-    ("Rename", "F2"),
-    ("New folder", "Ctrl+Shift+N"),
-    ("New file", "Ctrl+Alt+N"),
-    ("Copy / Cut / Paste", "Ctrl+C / X / V"),
-    ("Copy path", "Ctrl+Shift+C"),
-    ("Trash", "Delete"),
-    ("Delete permanently", "Shift+Delete"),
-    ("Undo", "Ctrl+Z"),
-    ("Redo", "Ctrl+Shift+Z"),
-    ("Select all", "Ctrl+A"),
-    ("Properties", "Alt+Enter"),
-    ("Go back / forward / up", "Alt+Left / Right / Up"),
-    ("Refresh", "F5 or Ctrl+R"),
-    ("New tab / Close tab", "Ctrl+T / Ctrl+W"),
-    ("Reopen closed tab", "Ctrl+Shift+T"),
-    ("Search", "Ctrl+F"),
-    ("Address bar", "Ctrl+L"),
-    ("Command palette", "Ctrl+Shift+P"),
-    ("Open terminal", "F4"),
-    ("Split view", "F3"),
-    ("Folders panel", "F7"),
-    ("Preview", "Space or F11"),
-    ("Hidden files", "Ctrl+H"),
-    ("Layouts", "Ctrl+1 … Ctrl+6"),
-    ("Settings", "Ctrl+,"),
-    ("Quit", "Ctrl+Q"),
-];
+thread_local! {
+    static DLG_FOCUS: Cell<(usize, usize)> = const { Cell::new((0, usize::MAX)) };
+}
 
 pub fn step_size(sizes: &[u32], cur: u32, dir: i32) -> u32 {
     let ix = sizes.iter().position(|s| *s >= cur).unwrap_or(0) as i32;
@@ -65,16 +40,85 @@ pub fn icon_named(name: &str, size: f32, color: u32) -> Option<AnyElement> {
             fsops::lookup_icon(&[format!("{name}-symbolic"), name.to_string()])
         }
     };
-    path.map(|p| {
+    path.and_then(|p| {
         let svg_file = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        let tint = (svg_file && fsops::svg_is_monochrome(&p)).then_some(color);
+        let tint = (svg_file && (fsops::svg_is_monochrome(&p) || fsops::svg_uses_theme_paint(&p) || fsops::svg_is_single_paint(&p))).then_some(color);
         let shown = fsops::display_icon(&p, (size * 2.0).round() as u32, tint);
-        img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
+        if shown.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) && !fsops::raster_has_ink(&shown) {
+            return None;
+        }
+        Some(img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element())
     })
+}
+
+fn icon_fallbacks(name: &str) -> &'static [&'static str] {
+    match name {
+        "edit-rename" => &["document-edit", "edit"],
+        "archive-insert" => &["package-x-generic", "application-zip", "archive-extract"],
+        "view-sort" => &["view-sort-ascending", "view-sort-descending"],
+        "view-list-icons" => &["view-list-details", "view-grid", "view-list-tree"],
+        "view-list-details" => &["view-list-tree", "view-list-icons", "folder"],
+        "view-filter" => &["edit-find", "view-filter-symbolic"],
+        "edit-select-invert" => &["edit-select-all", "edit-select"],
+        "edit" => &["configure", "document-edit", "application-menu"],
+        "configure" => &["preferences-system", "settings-configure"],
+        "document-properties" => &["document-properties-symbolic", "configure"],
+        _ => &[],
+    }
+}
+
+pub fn icon_named_or(name: &str, size: f32, color: u32) -> AnyElement {
+    if let Some(icon) = icon_named(name, size, color) {
+        return icon;
+    }
+    for fallback in icon_fallbacks(name) {
+        if let Some(icon) = icon_named(fallback, size, color) {
+            return icon;
+        }
+    }
+    // Last resort: the same name from Breeze, which ships the freedesktop action icons.
+    for theme_name in [format!("{name}-symbolic"), name.to_string()] {
+        if let Some(path) = fsops::lookup_icon_in("breeze", &theme_name).or_else(|| fsops::lookup_icon_in("breeze-dark", &theme_name)) {
+            let tint = (fsops::svg_is_monochrome(&path) || fsops::svg_uses_theme_paint(&path) || fsops::svg_is_single_paint(&path)).then_some(color);
+            let shown = fsops::display_icon(&path, (size * 2.0).round() as u32, tint);
+            if fsops::raster_has_ink(&shown) {
+                return img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element();
+            }
+        }
+    }
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .text_color(rgb(color))
+        .child(name.chars().next().unwrap_or('•').to_uppercase().to_string())
+        .into_any_element()
 }
 
 fn app_item(label: impl Into<SharedString>, action: MenuAction, bin: &str, fallback: &str) -> MenuItem {
     MenuItem::new(label, action).icon(fsops::icon_for_bin(bin).unwrap_or_else(|| fallback.to_string()))
+}
+
+fn service_menu_items(paths: &[PathBuf]) -> Vec<MenuItem> {
+    let actions = crate::servicemenu::actions_for(paths);
+    if actions.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<MenuItem> = actions
+        .into_iter()
+        .map(|action| {
+            let icon = if action.icon.is_empty() { "system-run".to_string() } else { action.icon.clone() };
+            MenuItem::new(action.name.clone(), MenuAction::Service(Arc::new(action))).icon(icon)
+        })
+        .collect();
+    if items.len() == 1 {
+        items
+    } else {
+        vec![MenuItem::submenu("Actions", items).icon("system-run")]
+    }
 }
 
 impl FilesApp {
@@ -93,6 +137,7 @@ impl FilesApp {
         let single = sel.len() == 1;
         if pane.in_trash() {
             let mut items = vec![MenuItem::new("Restore", MenuAction::Restore).icon("document-revert")];
+            items.push(MenuItem::new("Restore to…", MenuAction::RestoreTo).icon("document-revert"));
             if self.cfg.menu_delete {
                 items.push(MenuItem::new("Delete", MenuAction::DeletePermanent).icon("edit-delete").shortcut("Shift+Del"));
             }
@@ -105,9 +150,14 @@ impl FilesApp {
         let mut v = vec![MenuItem::new("Open", MenuAction::Open).icon("document-open").shortcut("Enter")];
         if single_dir {
             let p = sel[0].path.clone();
-            v.push(MenuItem::new("Open in New Tab", MenuAction::OpenNewTab).icon("tab-new"));
-            v.push(MenuItem::new("Open in New Window", MenuAction::OpenNewWindow).icon("window-new"));
-            v.push(MenuItem::new("Open in Split View", MenuAction::OpenInSplit(p)).icon("view-split-left-right"));
+            v.push(MenuItem::submenu(
+                "Open in…",
+                vec![
+                    MenuItem::new("New Tab", MenuAction::OpenNewTab).icon("tab-new"),
+                    MenuItem::new("New Window", MenuAction::OpenNewWindow).icon("window-new"),
+                    MenuItem::new("Split View", MenuAction::OpenInSplit(p)).icon("view-split-left-right"),
+                ],
+            ).icon("document-open"));
         }
         if pane.search.is_some() || sel.iter().any(|e| e.path.parent() != Some(pane.path.as_path())) {
             v.push(MenuItem::new("Open Containing Folder", MenuAction::OpenContaining).icon("folder"));
@@ -306,10 +356,17 @@ impl FilesApp {
                 v.push(MenuItem::new("Add to Places", MenuAction::Pin(p)).icon("bookmark-new"));
             }
             if !pane.in_archive() {
-                v.push(MenuItem::new("Set Icon…", MenuAction::SetFolderIcon).icon("folder"));
-                v.push(MenuItem::new("Reset Icon", MenuAction::ClearFolderIcon).icon("edit-clear"));
+                v.push(MenuItem::submenu(
+                    "Icon",
+                    vec![
+                        MenuItem::new("Set Icon…", MenuAction::SetFolderIcon).icon("folder"),
+                        MenuItem::new("Reset Icon", MenuAction::ClearFolderIcon).icon("edit-clear"),
+                    ],
+                ).icon("folder"));
             }
         }
+        let service_paths: Vec<PathBuf> = sel.iter().map(|e| e.path.clone()).collect();
+        v.extend(service_menu_items(&service_paths));
         v.push(MenuItem::sep());
         v.push(MenuItem::new("Properties", MenuAction::Properties).icon("document-properties").shortcut("Alt+Enter"));
         v
@@ -341,6 +398,10 @@ impl FilesApp {
         v.push(MenuItem::new("Select All", MenuAction::SelectAll).icon("edit-select-all").shortcut("Ctrl+A"));
         v.push(MenuItem::new("Select by Name…", MenuAction::SelectByName).icon("edit-select-all"));
         v.push(MenuItem::new("Invert Selection", MenuAction::InvertSelection).icon("edit-select-invert"));
+        let folder = pane.path.clone();
+        if folder.is_dir() {
+            v.extend(service_menu_items(&[folder]));
+        }
         v.push(MenuItem::new("Refresh", MenuAction::Refresh).icon("view-refresh").shortcut("F5"));
         if !pane.in_archive() && !fsops::is_home_page(&pane.path) {
             v.push(MenuItem::new("Disk Usage", MenuAction::DiskUsage).icon("drive-harddisk"));
@@ -535,6 +596,17 @@ impl FilesApp {
             MenuAction::SetFolderIcon => self.set_folder_icon(cx),
             MenuAction::ClearFolderIcon => self.clear_folder_icon(cx),
             MenuAction::Restore => self.restore_selected(cx),
+            MenuAction::RestoreTo => self.restore_to(cx),
+            MenuAction::Service(action) => {
+                let mut paths = self.pane().selected_paths();
+                if paths.is_empty() {
+                    paths.push(self.pane().path.clone());
+                }
+                if let Err(e) = crate::servicemenu::run(&action, &paths) {
+                    self.say(e);
+                    cx.notify();
+                }
+            }
             MenuAction::EmptyTrash => self.empty_trash(cx),
             MenuAction::SortBy(k) => {
                 if self.cfg.sort_key != k {
@@ -610,15 +682,31 @@ impl FilesApp {
             MenuAction::UnmountDevice(dev) => self.unmount_device(dev, false, cx),
             MenuAction::EjectDevice(dev) => self.unmount_device(dev, true, cx),
             MenuAction::Settings => {
-                self.dialog = if matches!(self.dialog.as_ref(), Some(Dialog::Settings)) {
-                    None
+                if matches!(self.dialog.as_ref(), Some(Dialog::Settings)) {
+                    self.dialog = None;
                 } else {
-                    Some(Dialog::Settings)
-                };
+                    self.set_dialog(Dialog::Settings);
+                }
                 cx.notify();
             }
             MenuAction::Noop => cx.notify(),
         }
+    }
+
+    fn menu_height(items: &[MenuItem]) -> f32 {
+        let mut h = 12.0;
+        for item in items {
+            h += if item.is_sep() { 13.0 } else { 40.0 };
+        }
+        h
+    }
+
+    fn row_top(items: &[MenuItem], index: usize) -> f32 {
+        let mut y = 6.0;
+        for item in items.iter().take(index) {
+            y += if item.is_sep() { 13.0 } else { 40.0 };
+        }
+        y
     }
 
     // ----- menu rendering ----------------------------------------------------------------------
@@ -631,20 +719,24 @@ impl FilesApp {
         open_sub: Option<usize>,
         sub_focus: Option<usize>,
         flip: bool,
+        menu_y: f32,
+        scroll_y: f32,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = self.theme;
         // Keep the menu inside the window. The sort menu is taller than a short
         // window, and an overflowing menu lets the click fall through to the listing.
-        let max_h = (self.vh - 16.0).max(160.0);
+        let max_h = (self.vh - 16.0).max(120.0);
+        let content_h = Self::menu_height(items);
+        let panel_h = content_h.min(max_h);
         let mut panel = div()
             .id(("menu-panel", level as usize))
             .flex()
             .flex_col()
+            .flex_none()
             .w(px(MENU_W))
-            .max_h(px(max_h))
-            .overflow_y_scroll()
-            .when(level == 0, |d| d.track_scroll(&self.menu_scroll))
+            .when(level == 1, |d| d.h(px(panel_h)).max_h(px(panel_h)).overflow_y_scroll())
+            .overflow_x_hidden()
             .p_1p5()
             .rounded_xl()
             .bg(wash(t.menu, self.cfg.menu_alpha()))
@@ -664,7 +756,7 @@ impl FilesApp {
             let focused = focus == Some(i);
             let has_sub = item.has_sub();
             let icon_color = if enabled { t.text } else { mix(t.text, t.menu, 0.55) };
-            let icon = item.icon.as_deref().and_then(|n| icon_named(n, 24., icon_color));
+            let icon = item.icon.as_deref().map(|n| icon_named_or(n, 24., icon_color));
             let well = div()
                 .w(px(32.))
                 .h(px(32.))
@@ -753,11 +845,20 @@ impl FilesApp {
                 }
             }
             if level == 0 && open_sub == Some(i) && has_sub {
-                let sub = self.menu_panel(&item.sub, sub_focus, 1, None, None, false, cx);
+                let sub = self.menu_panel(&item.sub, sub_focus, 1, None, None, false, menu_y, scroll_y, cx);
+                let sub_h = Self::menu_height(&item.sub).min((self.vh - 16.0).max(120.0));
+                let row_y = menu_y + Self::row_top(items, i) - scroll_y;
+                let mut sub_top = -6.0;
+                if row_y + sub_top + sub_h > self.vh - 8.0 {
+                    sub_top = self.vh - 8.0 - sub_h - row_y;
+                }
+                if row_y + sub_top < 8.0 {
+                    sub_top = 8.0 - row_y;
+                }
                 let sub = if flip {
-                    sub.absolute().right(px(MENU_W - 14.)).top(px(-6.))
+                    sub.absolute().right(px(MENU_W - 14.)).top(px(sub_top))
                 } else {
-                    sub.absolute().left(px(MENU_W - 14.)).top(px(-6.))
+                    sub.absolute().left(px(MENU_W - 14.)).top(px(sub_top))
                 };
                 // Deferred so a scrolled parent menu does not clip the submenu.
                 row = row.child(deferred(match self.motion(110) {
@@ -782,8 +883,21 @@ impl FilesApp {
             (m.items.clone(), m.pos, m.focus, m.open_sub, m.sub_focus)
         };
         let vw = f32::from(window.viewport_size().width);
-        let flip = f32::from(pos.x) + MENU_W * 2.0 > vw;
-        let panel = self.menu_panel(&items, focus, 0, open_sub, sub_focus, flip, cx);
+        let vh = f32::from(window.viewport_size().height);
+        self.vw = vw;
+        self.vh = vh;
+        let menu_h = Self::menu_height(&items).min((vh - 16.0).max(120.0));
+        let mut x = f32::from(pos.x);
+        let mut y = f32::from(pos.y);
+        if x + MENU_W > vw - 8.0 {
+            x = (vw - MENU_W - 8.0).max(8.0);
+        }
+        if y + menu_h > vh - 8.0 {
+            y = (vh - menu_h - 8.0).max(8.0);
+        }
+        let flip = x + MENU_W * 2.0 > vw;
+        let scroll_y = (-f32::from(self.menu_scroll.offset().y)).max(0.0);
+        let panel = self.menu_panel(&items, focus, 0, open_sub, sub_focus, flip, y, scroll_y, cx);
         Some(
             deferred(
                 div()
@@ -814,16 +928,31 @@ impl FilesApp {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(match self.motion(120) {
-                        Some(dur) => panel
-                            .with_animation(
-                                "menu-fade",
-                                Animation::new(dur).with_easing(ease_out_quint()),
-                                |el, d| el.opacity(d).mt(px(-12.0 * (1.0 - d))),
-                            )
-                            .into_any_element(),
-                        None => panel.into_any_element(),
-                    })),
+                    .child(
+                        div()
+                            .id("menu-clip")
+                            .relative()
+                            .absolute()
+                            .left(px(x))
+                            .top(px(y))
+                            .w(px(MENU_W))
+                            .h(px(menu_h))
+                            .max_h(px(menu_h))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.menu_scroll)
+                            .children(self.menu_scrollbar(menu_h))
+                            .occlude()
+                            .child(match self.motion(120) {
+                                Some(dur) => panel
+                                    .with_animation(
+                                        "menu-fade",
+                                        Animation::new(dur).with_easing(ease_out_quint()),
+                                        |el, d| el.opacity(d).mt(px(-12.0 * (1.0 - d))),
+                                    )
+                                    .into_any_element(),
+                                None => panel.into_any_element(),
+                            }),
+                    ),
             )
             .with_priority(10)
             .into_any_element(),
@@ -832,13 +961,31 @@ impl FilesApp {
 
     // ----- dialogs -----------------------------------------------------------------------------
 
+    fn setting_query(&self) -> String {
+        if matches!(self.edit, Some(Edit::SettingsSearch)) {
+            self.edit_buf.text.clone()
+        } else {
+            self.settings_query.clone()
+        }
+    }
+
+    fn setting_visible(&self, label: &str, hint: &str) -> bool {
+        let query = self.setting_query();
+        let query = query.trim().to_lowercase();
+        query.is_empty() || label.to_lowercase().contains(&query) || hint.to_lowercase().contains(&query)
+    }
+
     fn setting_row(&self, label: &str, hint: &str, control: impl IntoElement) -> Div {
+        if !self.setting_visible(label, hint) {
+            return div();
+        }
         let t = self.theme;
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_4()
+            .mb_2()
             .min_h(px(58.))
             .px_4()
             .py_2()
@@ -861,6 +1008,9 @@ impl FilesApp {
         on: bool,
         f: fn(&mut Config),
     ) -> Div {
+        if !self.setting_visible(label, hint) {
+            return div();
+        }
         let t = self.theme;
         let pill = div()
             .id(id)
@@ -1254,6 +1404,9 @@ impl FilesApp {
     }
 
     fn section_label(&self, text: &'static str) -> Div {
+        if !self.setting_query().trim().is_empty() {
+            return div();
+        }
         div().pt_3().pb_1().text_sm().text_color(rgb(self.theme.dim)).child(text)
     }
 
@@ -1311,10 +1464,14 @@ impl FilesApp {
             .cursor_pointer()
             .when(on, |d| d.bg(wash(t.selected, 0.95)).text_color(rgb(t.text)))
             .when(!on, |d| d.text_color(rgb(t.dim)).hover(|s| s.bg(wash(t.hover, 0.9)).text_color(rgb(t.text))))
-            .children(icon_named(icon, 18., if on { t.text } else { t.dim }))
+            .child(icon_named_or(icon, 18., if on { t.text } else { t.dim }))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.settings_page = page;
+                this.settings_query.clear();
+                if matches!(this.edit, Some(Edit::SettingsSearch)) {
+                    this.edit = None;
+                }
                 cx.notify();
             }))
     }
@@ -1336,6 +1493,8 @@ impl FilesApp {
             return None;
         }
         let t = self.theme;
+        self.dialog_btn_draw.set(0);
+        DLG_FOCUS.with(|c| c.set((0, self.dialog_btn)));
         let properties = matches!(self.dialog.as_ref(), Some(Dialog::Properties { .. }));
         let card = div()
             .id("dialog-card")
@@ -1397,8 +1556,15 @@ impl FilesApp {
                             .border_color(rgb(t.accent))
                             .bg(rgb(t.surface))
                             .cursor_text()
-                            .child(if editing { self.edit_buf.text.clone() } else { pattern.clone() })
+                            .child(if editing {
+                                text_field(&self.edit_buf, &t, self.edit_scroll, cx).into_any_element()
+                            } else {
+                                div().child(pattern.clone()).into_any_element()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if matches!(this.edit, Some(Edit::BulkPattern)) {
+                                    return;
+                                }
                                 let p = match &this.dialog {
                                     Some(Dialog::BulkRename { pattern, .. }) => pattern.clone(),
                                     _ => "{name}".into(),
@@ -1426,12 +1592,11 @@ impl FilesApp {
                 )
             }
             Dialog::ConfirmDelete(paths) => {
-                let n = paths.len();
                 let paths = paths.clone();
+                let subject = crate::app::named_items(&paths);
                 card.child(div().text_lg().child("Delete permanently?"))
                     .child(div().text_color(rgb(t.dim)).child(format!(
-                        "{n} item{} will be deleted for good. This can't be undone.",
-                        plural(n)
+                        "{subject} will be deleted for good. This can't be undone."
                     )))
                     .child(
                         div()
@@ -1577,10 +1742,10 @@ impl FilesApp {
                     )
             }
             Dialog::ConfirmTrash(paths) => {
-                let n = paths.len();
                 let paths = paths.clone();
+                let subject = crate::app::named_items(&paths);
                 card.child(div().text_lg().child("Move to Trash?"))
-                    .child(div().text_color(rgb(t.dim)).child(format!("Move {n} item{} to the Trash?", plural(n))))
+                    .child(div().text_color(rgb(t.dim)).child(format!("Move {subject} to the Trash?")))
                     .child(
                         div()
                             .flex()
@@ -1594,6 +1759,136 @@ impl FilesApp {
                             .child(dialog_button(t, "dlg-trash", "Move to Trash", false).on_click(cx.listener(
                                 move |this, _, _, cx| this.trash_paths(paths.clone(), cx),
                             ))),
+                    )
+            }
+            Dialog::JournalRecover { path, summary } => {
+                let path = path.clone();
+                let summary = summary.clone();
+                card.child(div().text_lg().child("A transfer was interrupted"))
+                    .child(div().text_color(rgb(t.dim)).child(summary))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(t, "jr-dismiss", "Dismiss", false).on_click(cx.listener(move |this, _, _, cx| {
+                                crate::journal::discard(&path);
+                                this.dialog = None;
+                                cx.notify();
+                            })))
+                            .child(dialog_button(t, "jr-back", "Roll back", true).on_click(cx.listener(|this, _, _, cx| this.rollback_journal(cx))))
+                            .child(dialog_button(t, "jr-resume", "Resume", false).on_click(cx.listener(|this, _, _, cx| this.resume_journal(cx)))),
+                    )
+            }
+            Dialog::UpdateArchive { .. } => {
+                card.child(div().text_lg().child("Update the archive?"))
+                    .child(div().text_color(rgb(t.dim)).child("The opened file changed. Write those edits back into the archive."))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(t, "ar-no", "Not now", false).on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(Dialog::UpdateArchive { cache, .. }) = this.dialog.as_ref() {
+                                    let cache = cache.clone();
+                                    if let Some(open) = this.archive_opens.iter_mut().find(|open| open.2 == cache) {
+                                        if let Ok(modified) = std::fs::metadata(&cache).and_then(|meta| meta.modified()) {
+                                            open.3 = modified;
+                                        }
+                                    }
+                                }
+                                this.dialog = None;
+                                cx.notify();
+                            })))
+                            .child(dialog_button(t, "ar-yes", "Update", false).on_click(cx.listener(|this, _, _, cx| this.update_archive(cx)))),
+                    )
+            }
+            Dialog::RestoreTo { dest, folders, .. } => {
+                let dest_name = dest.display().to_string();
+                let folders = folders.clone();
+                card.child(div().text_lg().child("Restore to"))
+                    .child(div().text_color(rgb(t.dim)).child(dest_name))
+                    .child(
+                        div().id("restore-to-folders").flex().flex_col().gap_1().max_h(px(240.)).overflow_y_scroll().children(folders.into_iter().enumerate().map(|(i, (name, path))| {
+                            let path2 = path.clone();
+                            div()
+                                .id(("restore-folder", i))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(t.hover)))
+                                .child(name)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(Dialog::RestoreTo { dest, folders, .. }) = &mut this.dialog {
+                                        *dest = path2.clone();
+                                        *folders = fsops::list_subfolders(dest);
+                                    }
+                                    cx.notify();
+                                }))
+                        })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(t, "rt-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })))
+                            .child(dialog_button(t, "rt-ok", "Restore", false).on_click(cx.listener(|this, _, _, cx| this.confirm_restore_to(cx)))),
+                    )
+            }
+            Dialog::MergeReview { items, dest, cut, rows } => {
+                let cut = *cut;
+                let shown = rows.iter().take(12).cloned().collect::<Vec<_>>();
+                let extra = rows.len().saturating_sub(shown.len());
+                let btn = |id: &'static str, label: &'static str, danger: bool, policy: Conflict, cx: &mut Context<Self>| {
+                    let (i, d) = (items.clone(), dest.clone());
+                    dialog_button(t, id, label, danger).on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_transfer(i.clone(), d.clone(), cut, policy, cx)
+                    }))
+                };
+                let mut list = div().id("merge-review").flex().flex_col().gap_1().max_h(px(260.)).overflow_y_scroll();
+                for row in shown {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().w(px(72.)).child(row.kind))
+                            .child(div().flex_1().truncate().child(row.name))
+                            .child(div().w(px(140.)).child(format!("{} {}", row.src_size, row.src_date)))
+                            .child(div().w(px(140.)).child(format!("{} {}", row.dst_size, row.dst_date))),
+                    );
+                }
+                if extra > 0 {
+                    list = list.child(div().text_xs().text_color(rgb(t.dim)).child(format!("{extra} more")));
+                }
+                card.w(px(720.))
+                    .child(div().text_lg().child("Review before merging"))
+                    .child(div().text_color(rgb(t.dim)).text_xs().child("New, replaced and identical files, with size and date."))
+                    .child(list)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(dialog_button(t, "mr-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })))
+                            .child(btn("mr-skip", "Skip", false, Conflict::Skip, cx))
+                            .child(btn("mr-both", "Keep both", false, Conflict::KeepBoth, cx))
+                            .child(btn("mr-newer", "Replace if newer", false, Conflict::Newer, cx))
+                            .child(btn("mr-replace", "Replace", true, Conflict::Replace, cx)),
                     )
             }
             Dialog::Conflict { items, dest, cut, names } => {
@@ -1613,7 +1908,12 @@ impl FilesApp {
                 let replace = btn("cf-replace", "Replace", true, Conflict::Replace, cx);
                 let both = btn("cf-both", "Keep both", false, Conflict::KeepBoth, cx);
                 let skip = btn("cf-skip", "Skip", false, Conflict::Skip, cx);
-                card.child(div().text_lg().child(format!("{n} file{} already exist{} in \"{dest_name}\"", plural(n), if n == 1 { "s" } else { "" })))
+                let exist_msg = if n == 1 {
+                    format!("{} already exists in \"{dest_name}\"", names.first().map(|s| format!("\"{s}\"")).unwrap_or_else(|| "1 file".into()))
+                } else {
+                    format!("{n} files already exist in \"{dest_name}\"")
+                };
+                card.child(div().text_lg().child(exist_msg))
                     .child(div().text_color(rgb(t.dim)).child(shown))
                     .child(div().text_color(rgb(t.dim)).text_xs().child("Replace overwrites (folders are merged). Keep both renames the new copies."))
                     .child(
@@ -1700,10 +2000,18 @@ impl FilesApp {
                             .border_color(rgb(t.accent))
                             .bg(rgb(t.surface))
                             .cursor_text()
-                            .child(if draft.is_empty() { "New tag name".to_string() } else { draft })
+                            .child(if editing {
+                                text_field(&self.edit_buf, &t, self.edit_scroll, cx).into_any_element()
+                            } else if draft.is_empty() {
+                                div().text_color(rgb(t.dim)).child("New tag name").into_any_element()
+                            } else {
+                                div().child(draft).into_any_element()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let text = this.edit_buf.text.clone();
-                                this.start_edit(Edit::TagName, text, cx);
+                                if matches!(this.edit, Some(Edit::TagName)) {
+                                    return;
+                                }
+                                this.start_edit(Edit::TagName, String::new(), cx);
                             })),
                     );
                 for (i, name) in this_custom_tags(self).into_iter().enumerate() {
@@ -1815,8 +2123,15 @@ impl FilesApp {
                             .border_color(rgb(t.accent))
                             .bg(rgb(t.surface))
                             .cursor_text()
-                            .child(if editing { self.edit_buf.text.clone() } else { pattern.clone() })
+                            .child(if editing {
+                                text_field(&self.edit_buf, &t, self.edit_scroll, cx).into_any_element()
+                            } else {
+                                div().child(pattern.clone()).into_any_element()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
+                                if matches!(this.edit, Some(Edit::SelectPattern)) {
+                                    return;
+                                }
                                 let p = match &this.dialog {
                                     Some(Dialog::SelectPattern { pattern }) => pattern.clone(),
                                     _ => "*.".into(),
@@ -1848,14 +2163,104 @@ impl FilesApp {
             Dialog::Settings => card,
         };
 
+        let count = DLG_FOCUS.with(|c| c.get().0);
+        self.dialog_btn_count.set(count);
+        if self.dialog_btn == usize::MAX && count > 0 {
+            self.dialog_btn = count - 1;
+        }
         Some(self.dialog_shell(card, cx))
+    }
+
+    fn settings_search_box(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let editing = matches!(self.edit, Some(Edit::SettingsSearch));
+        let query = self.setting_query();
+        div()
+            .id("settings-search")
+            .h(px(36.))
+            .px_3()
+            .flex()
+            .items_center()
+            .rounded_lg()
+            .bg(wash(t.surface, self.cfg.content_alpha()))
+            .border_1()
+            .border_color(rgb(if editing { t.accent } else { t.border }))
+            .cursor_text()
+            .on_click(cx.listener(|this, _, _, cx| {
+                let text = this.setting_query();
+                this.start_edit(Edit::SettingsSearch, text, cx);
+            }))
+            .child(if editing {
+                text_field(&self.edit_buf, &t, self.edit_scroll, cx).into_any_element()
+            } else if query.is_empty() {
+                div().text_color(rgb(t.dim)).child("Search settings").into_any_element()
+            } else {
+                div().child(query).into_any_element()
+            })
+    }
+
+    fn menu_scrollbar(&self, view_h: f32) -> Option<AnyElement> {
+        let t = self.theme;
+        let max = f32::from(self.menu_scroll.max_offset().y);
+        if max <= 1.0 || view_h <= 0.0 {
+            return None;
+        }
+        let off = (-f32::from(self.menu_scroll.offset().y)).clamp(0.0, max);
+        let thumb_h = (view_h * view_h / (view_h + max)).max(28.0);
+        let top = off / max * (view_h - thumb_h).max(1.0);
+        Some(
+            div()
+                .absolute()
+                .top(px(top))
+                .right(px(3.))
+                .w(px(6.))
+                .h(px(thumb_h))
+                .rounded_full()
+                .bg(rgb(mix(t.text, t.menu, 0.45)))
+                .into_any_element(),
+        )
+    }
+
+    fn settings_scrollbar(&self) -> Option<AnyElement> {
+        let t = self.theme;
+        let view_h = f32::from(self.settings_scroll.bounds().size.height);
+        let max = f32::from(self.settings_scroll.max_offset().y);
+        if max <= 1.0 || view_h <= 0.0 {
+            return None;
+        }
+        let off = (-f32::from(self.settings_scroll.offset().y)).clamp(0.0, max);
+        let thumb_h = (view_h * view_h / (view_h + max)).max(28.0);
+        let top = off / max * (view_h - thumb_h).max(1.0);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .h_full()
+                .w(px(12.))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .right(px(2.))
+                        .w(px(7.))
+                        .h(px(thumb_h))
+                        .rounded_full()
+                        .bg(rgb(mix(t.text, t.surface, 0.55))),
+                )
+                .into_any_element(),
+        )
     }
 
     pub fn render_settings_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let cfg = &self.cfg;
         let page = self.settings_page;
-        let sections: Vec<Div> = match page {
+        let searching = !self.setting_query().trim().is_empty();
+        let pages: Vec<u8> = if searching { (0..=6).collect() } else { vec![page] };
+        let mut sections: Vec<Div> = Vec::new();
+        for page in pages {
+        let page_rows: Vec<Div> = match page {
                     1 => vec![
                         self.section_label("Layout"),
                         self.toggle_setting(cx, "s-sync", "Use the same layout in every folder", "Off: each folder remembers its own view, sorting and grouping.", cfg.sync_views, |c| c.sync_views = !c.sync_views),
@@ -1907,8 +2312,10 @@ impl FilesApp {
                         self.toggle_setting(cx, "s-cd", "Ask before deleting permanently", "", cfg.confirm_delete, |c| c.confirm_delete = !c.confirm_delete),
                         self.toggle_setting(cx, "s-ct", "Ask before moving to Trash", "", cfg.confirm_trash, |c| c.confirm_trash = !c.confirm_trash),
                         self.toggle_setting(cx, "s-cclose", "Ask before closing several tabs", "Confirm when the window still has more than one tab", cfg.confirm_close_tabs, |c| c.confirm_close_tabs = !c.confirm_close_tabs),
-                        self.toggle_setting(cx, "s-crepl", "Ask before replacing a file", "Copy and move offer Replace, Keep both and Skip. Off: the existing file stays and the new copy is renamed.", cfg.confirm_replace, |c| c.confirm_replace = !c.confirm_replace),
+                        self.toggle_setting(cx, "s-crepl", "Ask before replacing a file", "Copy and move offer Replace, Keep both, Replace if newer and Skip. Off: the existing file stays and the new copy is renamed.", cfg.confirm_replace, |c| c.confirm_replace = !c.confirm_replace),
+                        self.toggle_setting(cx, "s-verify", "Verify after copy", "Hash the source and the copy. Useful for large files on external drives.", cfg.verify_copy, |c| c.verify_copy = !c.verify_copy),
                         self.toggle_setting(cx, "s-rwin", "Remember window size", "Reopen kfiles at the last size and position", cfg.remember_window, |c| c.remember_window = !c.remember_window),
+                        self.toggle_setting(cx, "s-session", "Restore session", "Reopen the same tabs, split and folders next time. Overrides Open at startup. Off until you turn it on.", cfg.restore_session, |c| c.restore_session = !c.restore_session),
                         self.segment_setting(cx, "s-start", "Open at startup", "Used when session restore is off. Computer is the start page.", &["Computer", "Personal", "Last folder"], match cfg.startup {
                             Startup::Home => 0,
                             Startup::Personal => 1,
@@ -1979,7 +2386,6 @@ impl FilesApp {
                     ],
                     5 => vec![
                         self.section_label("Integrations"),
-                        self.toggle_setting(cx, "s-session", "Restore session", "Reopen the same tabs, split and folders next time. Off until you turn it on.", cfg.restore_session, |c| c.restore_session = !c.restore_session),
                         self.toggle_setting(cx, "s-net", "Network places", "Show Connect to server and saved shares in the sidebar. Off until you turn it on.", cfg.show_network, |c| c.show_network = !c.show_network),
                         self.toggle_setting(cx, "s-defm", "Use as default file manager", "Open folders from other apps with kfiles. Off until you turn it on.", cfg.default_file_manager, |c| c.default_file_manager = !c.default_file_manager),
                         self.toggle_setting(cx, "s-git", "Show Git status", "Branch and changed files in the status bar and Details layout", cfg.git_status, |c| c.git_status = !c.git_status),
@@ -1988,14 +2394,81 @@ impl FilesApp {
                     ],
                     6 => {
                         let mut rows = vec![self.section_label("Keyboard shortcuts")];
-                        for (action, key) in SHORTCUTS.iter() {
-                            rows.push(
-                                self.setting_row(
-                                    *action,
-                                    "",
-                                    div().text_sm().text_color(rgb(t.dim)).child(*key),
-                                ),
-                            );
+                        rows.push(self.setting_row(
+                            "Click a shortcut, then press the new keys",
+                            if self.shortcut_edit.is_some() { "Press the new shortcut. Escape cancels." } else { "A shortcut already used by another command is refused. Custom actions go in ~/.config/kfiles/servicemenus" },
+                            div()
+                                .id("shortcut-reset-all")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(rgb(t.hover))
+                                .child("Reset all")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cfg.shortcuts.clear();
+                                    this.shortcut_edit = None;
+                                    this.cfg.save();
+                                    crate::bind_app_keys(cx, &this.cfg);
+                                    cx.notify();
+                                })),
+                        ));
+                        for (i, def) in crate::shortcuts::DEFAULTS.iter().enumerate() {
+                            let id = def.id.to_string();
+                            let reset_id = def.id.to_string();
+                            let keys = crate::shortcuts::keys_for(&self.cfg.shortcuts, def.id);
+                            let conflict = crate::shortcuts::conflict_for(&self.cfg.shortcuts, def.id, &keys);
+                            let custom = self.cfg.shortcuts.contains_key(def.id);
+                            let label = if self.shortcut_edit.as_deref() == Some(def.id) {
+                                "Press keys…".to_string()
+                            } else {
+                                crate::shortcuts::display_for(&self.cfg.shortcuts, def.id)
+                            };
+                            let hint = if let Some(other) = conflict {
+                                format!("Conflicts with {other}")
+                            } else if custom {
+                                format!("Default {}", def.display)
+                            } else {
+                                String::new()
+                            };
+                            rows.push(self.setting_row(
+                                def.label,
+                                &hint,
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(("shortcut", i))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(rgb(t.hover))
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| this.capture_shortcut(id.clone(), cx))),
+                                    )
+                                    .when(custom, |d| {
+                                        d.child(
+                                            div()
+                                                .id(("shortcut-reset", i))
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .text_color(rgb(t.dim))
+                                                .child("Reset")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cfg.shortcuts.remove(&reset_id);
+                                                    this.cfg.save();
+                                                    crate::bind_app_keys(cx, &this.cfg);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ));
                         }
                         rows
                     }
@@ -2017,19 +2490,24 @@ impl FilesApp {
                         self.toggle_setting(cx, "s-tags", "Show tags", "Colour tags in the sidebar, Computer, menus and file rows. Off unless you use them.", cfg.tags, |c| c.tags = !c.tags),
                     ],
                 };
+        sections.extend(page_rows);
+        }
         let mut list = div()
             .id("settings-list")
             .flex()
             .flex_col()
-            .gap_2()
             .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
             .flex_1()
+            .min_h(px(0.))
             .min_w(px(0.))
             .w_full()
-            .pr_1();
+            .pr_3();
+        // gap is on the rows so hidden search rows do not leave holes
         for s in sections {
             list = list.child(s);
         }
+        let settings_bar = self.settings_scrollbar();
         let nav = div()
             .id("settings-nav")
             .flex()
@@ -2047,7 +2525,7 @@ impl FilesApp {
             .child(self.settings_nav(cx, 1, "Layout", "view-list-details"))
             .child(self.settings_nav(cx, 2, "Behaviour", "preferences-system"))
             .child(self.settings_nav(cx, 3, "Appearance", "kfiles-appearance"))
-            .child(self.settings_nav(cx, 4, "Context menu", "edit"))
+            .child(self.settings_nav(cx, 4, "Context menu", "configure"))
             .child(self.settings_nav(cx, 5, "Integrations", "network-server"))
             .child(self.settings_nav(cx, 6, "Shortcuts", "input-keyboard"));
         let title = Self::settings_page_name(page);
@@ -2056,6 +2534,8 @@ impl FilesApp {
             .flex()
             .flex_row()
             .flex_1()
+            .h_full()
+            .min_h(px(0.))
             .min_w(px(0.))
             .overflow_hidden()
             .bg(wash(t.bg, self.cfg.content_alpha()))
@@ -2071,8 +2551,18 @@ impl FilesApp {
                     .pt_5()
                     .pb_4()
                     .gap_3()
-                    .child(div().text_2xl().child(title))
-                    .child(list)
+                    .child(div().text_2xl().child(if searching { "Search" } else { title }))
+                    .child(self.settings_search_box(cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(list)
+                            .children(settings_bar),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2263,6 +2753,9 @@ fn comma_num(s: &str) -> String {
 }
 
 fn dialog_button(t: Theme, id: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
+    let (ix, focus) = DLG_FOCUS.with(|c| c.get());
+    DLG_FOCUS.with(|c| c.set((ix + 1, focus)));
+    let focused = focus == ix;
     div()
         .id(id)
         .px_4()
@@ -2271,6 +2764,8 @@ fn dialog_button(t: Theme, id: &'static str, label: &'static str, danger: bool) 
         .items_center()
         .rounded_lg()
         .cursor_pointer()
+        .border_2()
+        .border_color(rgb(if focused { t.accent } else if danger { 0xc42b1c } else { t.hover }))
         .bg(rgb(if danger { 0xc42b1c } else { t.hover }))
         .hover(|s| s.bg(rgb(if danger { 0xa52317 } else { t.selected })))
         .text_color(rgb(if danger { 0xffffff } else { t.text }))

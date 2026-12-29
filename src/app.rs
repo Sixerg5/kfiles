@@ -1,6 +1,7 @@
 //! Application state and behaviour. Rendering lives in ui.rs, menus/dialogs in menu.rs.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fs,
     io::Read,
@@ -90,6 +91,8 @@ pub struct FilesApp {
     pub focus: FocusHandle,
     pub preview_seq: u64,
     pub settings_page: u8,
+    pub settings_query: String,
+    pub settings_scroll: gpui::ScrollHandle,
     pub git: Option<fsops::GitInfo>,
     pub git_for: Option<PathBuf>,
     git_running: bool,
@@ -104,6 +107,12 @@ pub struct FilesApp {
     pub tab_tear: Option<(usize, bool)>,
     /// A listing reload happened while a pane was showing search results.
     search_reload: bool,
+    pub shortcut_edit: Option<String>,
+    pub archive_opens: Vec<(PathBuf, PathBuf, PathBuf, std::time::SystemTime)>,
+    /// Focused dialog button. `usize::MAX` means the default (usually the last) button.
+    pub dialog_btn: usize,
+    pub dialog_btn_count: Cell<usize>,
+    pub dialog_btn_draw: Cell<usize>,
 }
 
 impl Focusable for FilesApp {
@@ -193,6 +202,7 @@ impl FilesApp {
             edit_buf: TextBuf::default(),
             menu: None,
             menu_scroll: gpui::ScrollHandle::new(),
+            settings_scroll: gpui::ScrollHandle::new(),
             menu_closed_at: None,
             dialog: None,
             status: None,
@@ -241,6 +251,7 @@ impl FilesApp {
             focus: cx.focus_handle(),
             preview_seq: 0,
             settings_page: 0,
+            settings_query: String::new(),
             git: None,
             git_for: None,
             git_running: false,
@@ -253,6 +264,11 @@ impl FilesApp {
             cfg_save_pending: false,
             tab_tear: None,
             search_reload: false,
+            shortcut_edit: None,
+            archive_opens: Vec::new(),
+            dialog_btn: usize::MAX,
+            dialog_btn_count: Cell::new(0),
+            dialog_btn_draw: Cell::new(0),
         };
         cx.set_reduce_motion(!animations);
         app.reload_all();
@@ -262,10 +278,19 @@ impl FilesApp {
         let here = app.pane().path.clone();
         app.remember_dir(&here);
         app.recent = fsops::recent_files(12);
+        if let Some(journal) = crate::journal::unfinished().into_iter().next() {
+            let n = journal.done.len();
+            let left = journal.remaining().len();
+            app.set_dialog(Dialog::JournalRecover {
+                path: journal.path.clone(),
+                summary: format!("{n} file{} finished, {left} left", plural(n)),
+            });
+        }
         app.sync_watch();
         app.refresh_folder_sizes(cx);
         app.refresh_folder_counts(cx);
         app.request_thumbs(cx);
+        app.apply_shot_hook(cx);
         cx.on_app_quit(|this, _| {
             this.flush_save();
             async {}
@@ -282,6 +307,54 @@ impl FilesApp {
         })
         .detach();
         app
+    }
+
+    /// Screenshot helper. `KFILES_SHOT` opens a settings page or a menu on launch.
+    fn apply_shot_hook(&mut self, cx: &mut Context<Self>) {
+        let Ok(shot) = std::env::var("KFILES_SHOT") else { return };
+        match shot.as_str() {
+            "settings" | "settings-layout" | "settings-behaviour" | "settings-shortcuts" | "settings-search" | "settings-context" => {
+                self.set_dialog(Dialog::Settings);
+                self.settings_page = match shot.as_str() {
+                    "settings-layout" => 1,
+                    "settings-behaviour" => 2,
+                    "settings-context" => 4,
+                    "settings-shortcuts" => 6,
+                    _ => 0,
+                };
+                if shot == "settings-search" {
+                    self.settings_query = "session".into();
+                }
+                if shot == "settings-behaviour" {
+                    self.settings_scroll.set_offset(gpui::Point::new(gpui::px(0.), gpui::px(-260.)));
+                }
+            }
+            "menu-folder" | "menu-file" | "menu-bg" | "menu-actions" => {
+                if shot != "menu-bg" {
+                    let want_dir = shot == "menu-folder" || shot == "menu-actions";
+                    if let Some(entry) = self.pane().entries.iter().find(|e| e.is_dir == want_dir).cloned() {
+                        self.pane_mut().select_paths(&[entry.path]);
+                    }
+                }
+                let items = if shot == "menu-bg" { self.background_menu_items() } else { self.item_menu_items() };
+                let (x, y) = if std::env::var("KFILES_SHOT_CORNER").is_ok() { (640., 420.) } else { (420., 180.) };
+                self.open_menu(items, gpui::Point::new(gpui::px(x), gpui::px(y)), cx);
+                if std::env::var_os("KFILES_SHOT_SCROLL").is_some() {
+                    self.menu_scroll.set_offset(gpui::Point::new(gpui::px(0.), gpui::px(-400.)));
+                }
+                if shot == "menu-folder" || shot == "menu-actions" {
+                    let want = if shot == "menu-actions" { "Actions" } else { "Open in…" };
+                    if let Some(menu) = self.menu.as_mut() {
+                        if let Some(ix) = menu.items.iter().position(|item| item.label.as_ref() == want) {
+                            menu.open_sub = Some(ix);
+                            menu.focus = Some(ix);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     /// Opens a window that keeps an existing tab, including its history and split.
@@ -398,6 +471,7 @@ impl FilesApp {
             self.refresh_git(cx);
         }
         self.sync_watch();
+        self.check_archive_edits(cx);
         self.drain_desktop_requests(cx);
         self.request_thumbs(cx);
     }
@@ -664,11 +738,7 @@ impl FilesApp {
         if ix >= p.entries.len() {
             return;
         }
-        if !p.selected.remove(&ix) {
-            p.selected.insert(ix);
-        }
-        p.cursor = Some(ix);
-        p.anchor = Some(ix);
+        p.toggle_ix(ix);
         self.changed(cx);
     }
 
@@ -711,7 +781,19 @@ impl FilesApp {
         );
     }
 
+    pub fn set_dialog(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.dialog_btn = usize::MAX;
+        self.dialog_btn_count.set(0);
+        self.dialog_btn_draw.set(0);
+    }
+
     pub fn reload_all(&mut self) {
+        let scrolls: Vec<Vec<gpui::Point<gpui::Pixels>>> = self
+            .tabs
+            .iter()
+            .map(|tab| tab.panes.iter().map(|p| p.scroll.0.borrow().base_handle.offset()).collect())
+            .collect();
         self.folder_children.clear();
         self.col_cache.clear();
         self.folder_sizes.clear();
@@ -726,6 +808,11 @@ impl FilesApp {
                     continue;
                 }
                 pane.reload(&o);
+            }
+        }
+        for (tab, offs) in self.tabs.iter().zip(scrolls) {
+            for (pane, off) in tab.panes.iter().zip(offs) {
+                pane.scroll.0.borrow().base_handle.set_offset(off);
             }
         }
         if search {
@@ -1183,12 +1270,20 @@ impl FilesApp {
             self.say("Couldn't open this archive item");
             return;
         };
+        let (archive2, member2) = (archive.clone(), member.clone());
         self.run_task(
             "Opening from archive…",
             move || fsops::extract_archive_file(&archive, &member),
-            |this, res, cx| {
+            move |this, res, cx| {
                 match res {
-                    Ok(out) => cx.open_with_system(&out),
+                    Ok(out) => {
+                        if let Ok(modified) = fs::metadata(&out).and_then(|meta| meta.modified()) {
+                            this.archive_opens.retain(|open| open.2 != out);
+                            this.archive_opens.push((archive2, member2, out.clone(), modified));
+                        }
+                        this.say("Opened from the archive. Saving the file will offer to update the archive.");
+                        cx.open_with_system(&out);
+                    }
                     Err(e) => this.say(e),
                 }
                 this.changed(cx);
@@ -1208,20 +1303,22 @@ impl FilesApp {
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
-        let sel: Vec<usize> = self.pane().selected.iter().copied().collect();
+        let sel = self.pane().selected_entries();
         match sel.as_slice() {
             [] => {}
-            [one] => self.open_entry(*one, cx),
+            [one] => {
+                if let Some(ix) = self.pane().index_of(&one.path) {
+                    self.open_entry(ix, cx);
+                }
+            }
             many => {
                 let mut folders = Vec::new();
                 let mut files = Vec::new();
-                for ix in many.iter().copied() {
-                    if let Some(e) = self.pane().entries.get(ix) {
-                        if e.is_dir {
-                            folders.push(e.path.clone());
-                        } else {
-                            files.push(e.path.clone());
-                        }
+                for e in many {
+                    if e.is_dir {
+                        folders.push(e.path.clone());
+                    } else {
+                        files.push(e.path.clone());
                     }
                 }
                 for p in files {
@@ -1300,20 +1397,10 @@ impl FilesApp {
             return;
         }
         if mods.shift {
-            let a = p.anchor.unwrap_or(ix);
-            if !mods.control {
-                p.selected.clear();
-            }
-            for i in a.min(ix)..=a.max(ix) {
-                p.selected.insert(i);
-            }
-            p.cursor = Some(ix);
+            let a = p.anchor.as_ref().and_then(|path| p.index_of(path)).unwrap_or(ix);
+            p.select_range(a, ix, mods.control);
         } else if mods.control {
-            if !p.selected.remove(&ix) {
-                p.selected.insert(ix);
-            }
-            p.anchor = Some(ix);
-            p.cursor = Some(ix);
+            p.toggle_ix(ix);
         } else if single || count >= 2 {
             // A habitual double-click in single-click mode must not also open whatever ends up
             // under the cursor after the first click navigated away.
@@ -1344,18 +1431,20 @@ impl FilesApp {
         if n == 0 {
             return;
         }
-        let next = match p.cursor {
+        let next = match p.cursor_index() {
             None => if delta > 0 { 0 } else { n - 1 },
             Some(c) => (c as isize + delta).clamp(0, n as isize - 1) as usize,
         };
         if extend {
-            let a = p.anchor.or(p.cursor).unwrap_or(next);
-            p.anchor = Some(a);
-            p.selected = (a.min(next)..=a.max(next)).collect();
+            let a = p.anchor.as_ref().and_then(|path| p.index_of(path)).or(p.cursor_index()).unwrap_or(next);
+            if p.anchor.is_none() {
+                p.anchor = p.path_at(a);
+            }
+            p.select_range(a, next, false);
         } else {
             p.select_only(next);
         }
-        p.cursor = Some(next);
+        p.cursor = p.path_at(next);
         let row = p.visual_row_of(next);
         let _ = (grid, cols);
         p.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
@@ -1373,7 +1462,7 @@ impl FilesApp {
             ViewMode::Columns => {
                 if dir < 0 {
                     self.go_up(cx);
-                } else if let Some(ix) = self.pane().cursor.filter(|i| self.pane().entries.get(*i).is_some_and(|e| e.is_dir)) {
+                } else if let Some(ix) = self.pane().cursor_index().filter(|i| self.pane().entries.get(*i).is_some_and(|e| e.is_dir)) {
                     self.open_entry(ix, cx);
                 }
             }
@@ -1403,7 +1492,7 @@ impl FilesApp {
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         let p = self.pane_mut();
-        p.selected = (0..p.entries.len()).collect();
+        p.select_all_visible();
         self.changed(cx);
     }
 
@@ -1470,7 +1559,7 @@ impl FilesApp {
             return;
         }
         let dest = if fsops::is_home_page(&self.pane().path) { fsops::home_dir() } else { self.pane().path.clone() };
-        self.dialog = Some(Dialog::PickFolder {
+        self.set_dialog(Dialog::PickFolder {
             title: "Extract to".into(),
             folders: fsops::list_subfolders(&dest),
             dest,
@@ -1638,8 +1727,7 @@ impl FilesApp {
 
     pub fn invert_selection(&mut self, cx: &mut Context<Self>) {
         let p = self.pane_mut();
-        let all: Vec<usize> = (0..p.entries.len()).collect();
-        p.selected = all.into_iter().filter(|i| !p.selected.contains(i)).collect();
+        p.invert_visible();
         self.changed(cx);
     }
 
@@ -1650,7 +1738,7 @@ impl FilesApp {
             cx.notify();
             return;
         };
-        let mut cmd = std::process::Command::new(bin);
+        let mut cmd = crate::cmd::Command::new(bin);
         for p in &paths {
             cmd.arg(p);
         }
@@ -1667,7 +1755,7 @@ impl FilesApp {
             cx.notify();
             return;
         }
-        let mut cmd = std::process::Command::new("xdg-email");
+        let mut cmd = crate::cmd::Command::new("xdg-email");
         for p in &paths {
             cmd.arg("--attach").arg(p);
         }
@@ -1696,7 +1784,7 @@ impl FilesApp {
             cx.notify();
             return;
         }
-        self.dialog = Some(Dialog::PickDefaultApp { path, apps });
+        self.set_dialog(Dialog::PickDefaultApp { path, apps });
         cx.notify();
     }
 
@@ -1796,12 +1884,12 @@ impl FilesApp {
     /// asks first, because quitting mid-transfer can leave a partial folder.
     pub fn request_quit(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.transfer_running() && !self.allow_close {
-            self.dialog = Some(Dialog::ConfirmQuitTransfer);
+            self.set_dialog(Dialog::ConfirmQuitTransfer);
             cx.notify();
             return;
         }
         if !self.allow_close && self.cfg.confirm_close_tabs && self.tabs.len() > 1 {
-            self.dialog = Some(Dialog::ConfirmClose);
+            self.set_dialog(Dialog::ConfirmClose);
             cx.notify();
             return;
         }
@@ -1853,6 +1941,7 @@ impl FilesApp {
                 self.cfg.confirm_delete = defaults.confirm_delete;
                 self.cfg.confirm_trash = defaults.confirm_trash;
                 self.cfg.startup = defaults.startup;
+                self.cfg.restore_session = defaults.restore_session;
                 self.cfg.folder_sizes = defaults.folder_sizes;
                 self.cfg.browse_archives = defaults.browse_archives;
                 self.cfg.confirm_close_tabs = defaults.confirm_close_tabs;
@@ -1890,13 +1979,13 @@ impl FilesApp {
                 self.cfg.menu_copy_uri = defaults.menu_copy_uri;
             }
             5 => {
-                self.cfg.restore_session = defaults.restore_session;
                 self.cfg.show_network = defaults.show_network;
                 self.cfg.default_file_manager = defaults.default_file_manager;
                 self.cfg.git_status = defaults.git_status;
                 self.cfg.preferred_terminal = defaults.preferred_terminal;
                 self.cfg.preferred_editor = defaults.preferred_editor;
             }
+            6 => self.cfg.shortcuts.clear(),
             _ => {}
         }
         self.after_cfg_change(cx);
@@ -1966,7 +2055,8 @@ impl FilesApp {
             // Keep the existing file and rename the incoming copy.
             self.start_transfer(items, dest, cut, Conflict::KeepBoth, cx);
         } else {
-            self.dialog = Some(Dialog::Conflict { items, dest, cut, names });
+            let rows = fsops::plan_merge(&items, &dest);
+            self.set_dialog(Dialog::MergeReview { items, dest, cut, rows });
             cx.notify();
         }
     }
@@ -1986,11 +2076,36 @@ impl FilesApp {
         let dest_name = dest.file_name().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
         let label = format!("{} {n} item{} to {dest_name}", if cut { "Moving" } else { "Copying" }, plural(n));
         let prog = Arc::new(OpProgress::default());
+        prog.verify.store(self.cfg.verify_copy, std::sync::atomic::Ordering::Relaxed);
+        match crate::journal::Journal::start(&items, &dest, cut, policy, self.cfg.verify_copy) {
+            Ok(journal) => {
+                if let Ok(mut slot) = prog.journal.lock() {
+                    *slot = Some(journal);
+                }
+            }
+            Err(e) => {
+                self.say(e);
+                cx.notify();
+                return;
+            }
+        }
         let id = self.begin_op(&label, Some(prog.clone()), cx);
         let dest2 = dest.clone();
         let cut_items = items.clone();
         self.spawn_bg(
-            move || fsops::transfer_with(&items, &dest, cut, policy, &prog),
+            move || {
+                let mut result = fsops::transfer_with(&items, &dest, cut, policy, &prog);
+                if result.error.is_none() && !result.cancelled {
+                    if let Ok(mut slot) = prog.journal.lock() {
+                        if let Some(journal) = slot.as_mut() {
+                            if let Err(e) = journal.finish() {
+                                result.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                result
+            },
             move |this, t, cx| {
                 let created: Vec<PathBuf> = t.pairs.iter().map(|(_, d)| d.clone()).collect();
                 if !t.pairs.is_empty() {
@@ -2062,12 +2177,12 @@ impl FilesApp {
             return;
         }
         if self.pane().in_trash() {
-            self.dialog = Some(Dialog::ConfirmDelete(paths));
+            self.set_dialog(Dialog::ConfirmDelete(paths));
             cx.notify();
             return;
         }
         if self.cfg.confirm_trash {
-            self.dialog = Some(Dialog::ConfirmTrash(paths));
+            self.set_dialog(Dialog::ConfirmTrash(paths));
             cx.notify();
             return;
         }
@@ -2115,7 +2230,7 @@ impl FilesApp {
             return;
         }
         if self.cfg.confirm_delete {
-            self.dialog = Some(Dialog::ConfirmDelete(paths));
+            self.set_dialog(Dialog::ConfirmDelete(paths));
             cx.notify();
         } else {
             self.delete_permanent(paths, cx);
@@ -2143,11 +2258,136 @@ impl FilesApp {
         );
     }
 
-    pub fn restore_selected(&mut self, cx: &mut Context<Self>) {
-        let paths = self.pane().selected_paths();
+    fn selected_trash_ids(&self) -> Vec<PathBuf> {
+        self.pane()
+            .selected_entries()
+            .iter()
+            .filter_map(|entry| entry.trash_id.clone())
+            .collect()
+    }
+
+    pub fn restore_to(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_trash_ids();
+        if ids.is_empty() {
+            self.say("Nothing to restore");
+            return;
+        }
+        let dest = fsops::home_dir();
+        self.set_dialog(Dialog::RestoreTo { ids, folders: fsops::list_subfolders(&dest), dest });
+        cx.notify();
+    }
+
+    pub fn confirm_restore_to(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::RestoreTo { ids, dest, .. }) = self.dialog.as_ref() else { return };
+        let (ids, dest) = (ids.clone(), dest.clone());
+        self.dialog = None;
         self.run_task(
             "Restoring…",
-            move || fsops::restore_trash_paths(&paths),
+            move || {
+                let restored = fsops::restore_trash_ids(&ids)?;
+                for path in &restored {
+                    let Some(name) = path.file_name() else { continue };
+                    let target = dest.join(name);
+                    if path != &target && fsops::path_present(path) {
+                        fs::rename(path, &target).map_err(|e| format!("Couldn't move restored file: {e}"))?;
+                    }
+                }
+                Ok::<(), String>(())
+            },
+            |this, res, cx| {
+                this.say(match res {
+                    Ok(()) => "Restored".into(),
+                    Err(e) => format!("Couldn't restore: {e}"),
+                });
+                this.reload_all();
+                this.changed(cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn resume_journal(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::JournalRecover { path, .. }) = self.dialog.as_ref() else { return };
+        let Some(journal) = crate::journal::Journal::load(path) else {
+            self.dialog = None;
+            return;
+        };
+        let left = journal.remaining();
+        self.dialog = None;
+        crate::journal::discard(&journal.path);
+        self.start_transfer(left, journal.dest, journal.cut, journal.policy, cx);
+    }
+
+    pub fn rollback_journal(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::JournalRecover { path, .. }) = self.dialog.as_ref() else { return };
+        let path = path.clone();
+        self.dialog = None;
+        self.run_task(
+            "Rolling back…",
+            move || crate::journal::Journal::load(&path).map(|journal| journal.rollback()).unwrap_or(Ok(())),
+            |this, res, cx| {
+                this.say(match res {
+                    Ok(()) => "Rolled the transfer back".into(),
+                    Err(e) => format!("Couldn't roll back: {e}"),
+                });
+                this.reload_all();
+                this.changed(cx);
+            },
+            cx,
+        );
+    }
+
+    fn check_archive_edits(&mut self, cx: &mut Context<Self>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        for (archive, member, cache, seen) in &self.archive_opens {
+            let Ok(modified) = fs::metadata(cache).and_then(|meta| meta.modified()) else { continue };
+            if modified > *seen {
+                self.set_dialog(Dialog::UpdateArchive {
+                    archive: archive.clone(),
+                    member: member.clone(),
+                    cache: cache.clone(),
+                });
+                cx.notify();
+                return;
+            }
+        }
+    }
+
+    pub fn update_archive(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::UpdateArchive { archive, member, cache }) = self.dialog.as_ref() else { return };
+        let (archive, member, cache) = (archive.clone(), member.clone(), cache.clone());
+        self.dialog = None;
+        if let Some(open) = self.archive_opens.iter_mut().find(|open| open.2 == cache) {
+            if let Ok(modified) = fs::metadata(&cache).and_then(|meta| meta.modified()) {
+                open.3 = modified;
+            }
+        }
+        self.run_task(
+            "Updating archive…",
+            move || fsops::replace_archive_member(&archive, &member, &cache),
+            |this, res, cx| {
+                this.say(match res {
+                    Ok(()) => "Updated the archive".into(),
+                    Err(e) => format!("Couldn't update the archive: {e}"),
+                });
+                this.changed(cx);
+            },
+            cx,
+        );
+    }
+
+    pub fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        let ids = self.selected_trash_ids();
+        self.run_task(
+            "Restoring…",
+            move || {
+                if ids.is_empty() {
+                    return Err("Nothing to restore".into());
+                }
+                fsops::restore_trash_ids(&ids).map(|_| ())
+            },
             |this, res, cx| {
                 this.say(match res {
                     Ok(()) => "Restored".to_string(),
@@ -2281,18 +2521,19 @@ impl FilesApp {
             self.say("Archives are read-only here. Extract first to change them.");
             return;
         }
-        if self.pane().selected.len() > 1 {
+        if self.pane().selected_paths().len() > 1 {
             self.open_bulk_rename(cx);
             return;
         }
         let p = self.pane();
-        let ix = match p.selected.iter().copied().collect::<Vec<_>>().as_slice() {
-            [one] => *one,
-            _ => match p.cursor {
-                Some(c) => c,
+        let path = match p.selected_paths().as_slice() {
+            [one] => one.clone(),
+            _ => match &p.cursor {
+                Some(c) => c.clone(),
                 None => return,
             },
         };
+        let Some(ix) = p.index_of(&path) else { return };
         let Some(e) = p.entries.get(ix) else { return };
         let name = e.name.to_string();
         let stem_len = if e.is_dir {
@@ -2334,7 +2575,7 @@ impl FilesApp {
                 cx.notify();
             }
             Some(Edit::Palette) => self.cancel_edit(cx),
-            Some(Edit::BulkPattern) | Some(Edit::TagName) | Some(Edit::SelectPattern) | None => {}
+            Some(Edit::BulkPattern) | Some(Edit::TagName) | Some(Edit::SelectPattern) | Some(Edit::SettingsSearch) | None => {}
         }
     }
 
@@ -2402,6 +2643,10 @@ impl FilesApp {
                 }
                 self.apply_select_pattern(cx);
             }
+            Edit::SettingsSearch => {
+                self.settings_query = text;
+                cx.notify();
+            }
         }
     }
 
@@ -2410,7 +2655,7 @@ impl FilesApp {
         if paths.len() < 2 {
             return;
         }
-        self.dialog = Some(Dialog::BulkRename { paths, pattern: "{name}".into() });
+        self.set_dialog(Dialog::BulkRename { paths, pattern: "{name}".into() });
         self.start_edit(Edit::BulkPattern, "{name}".into(), cx);
     }
 
@@ -2533,18 +2778,50 @@ impl FilesApp {
         !self.ta_buf.is_empty() && self.ta_time.is_some_and(|t| t.elapsed() <= Duration::from_millis(1000))
     }
 
-    pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    pub fn capture_shortcut(&mut self, id: String, cx: &mut Context<Self>) {
+        self.shortcut_edit = Some(id);
+        cx.notify();
+    }
+
+    pub fn on_key(&mut self, ev: &KeyDownEvent, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.shortcut_edit.clone() {
+            let ks = &ev.keystroke;
+            if ks.key == "escape" {
+                self.shortcut_edit = None;
+                cx.notify();
+                return;
+            }
+            if let Some(binding) = crate::shortcuts::binding_from_key(ks.modifiers.control, ks.modifiers.alt, ks.modifiers.shift, &ks.key) {
+                if let Some(other) = crate::shortcuts::conflict_for(&self.cfg.shortcuts, &id, &binding) {
+                    self.say(format!("Already used by {other}"));
+                    cx.notify();
+                    return;
+                }
+                self.cfg.shortcuts.insert(id, binding);
+                self.cfg.save();
+                self.shortcut_edit = None;
+                crate::bind_app_keys(&mut *cx, &self.cfg);
+                cx.notify();
+            }
+            return;
+        }
         let Some(edit) = self.edit.clone() else {
             let ks = &ev.keystroke;
             if self.dialog.is_some() {
                 match ks.key.as_str() {
-                    "enter" => self.confirm_dialog(cx),
+                    "enter" => self.activate_dialog_button(window, cx),
                     "escape" => {
                         self.dialog = None;
+                        self.edit = None;
                         cx.notify();
                     }
+                    "tab" => self.dialog_tab(ks.modifiers.shift, cx),
                     _ => {}
                 }
+                return;
+            }
+            if self.menu.is_some() {
+                // Arrow keys, Enter and Esc are handled by the menu key bindings.
                 return;
             }
             // Dolphin-style keyboard search: typing jumps to the first matching name.
@@ -2589,11 +2866,19 @@ impl FilesApp {
             }
         }
         match ks.key.as_str() {
+            "tab" if self.dialog.is_some() => {
+                self.dialog_tab(m.shift, cx);
+                return;
+            }
+            "enter" if self.dialog.is_some() => return self.activate_dialog_button(window, cx),
             "enter" => return self.commit_edit(cx),
             "escape" => {
                 if matches!(edit, Edit::Address) && (!self.pane().filter.is_empty() || self.pane().search.is_some()) {
                     self.edit = None;
                     self.exit_search(cx);
+                } else if matches!(edit, Edit::SettingsSearch) {
+                    self.settings_query.clear();
+                    self.cancel_edit(cx);
                 } else {
                     self.cancel_edit(cx);
                 }
@@ -2601,35 +2886,18 @@ impl FilesApp {
             }
             "backspace" => self.edit_buf.backspace(),
             "delete" => self.edit_buf.delete(),
-            "left" if m.control => self.edit_buf.word_left(m.shift),
-            "right" if m.control => self.edit_buf.word_right(m.shift),
+            "left" if m.control || m.alt => self.edit_buf.word_left(m.shift),
+            "right" if m.control || m.alt => self.edit_buf.word_right(m.shift),
             "left" => self.edit_buf.left(m.shift),
             "right" => self.edit_buf.right(m.shift),
             "home" => self.edit_buf.home(m.shift),
             "end" => self.edit_buf.end(m.shift),
             "a" if m.control => self.edit_buf.select_all(),
             "c" if m.control => {
-                let text = if self.edit_buf.has_selection() {
-                    self.edit_buf.selected_text()
-                } else {
-                    self.edit_buf.text.clone()
-                };
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.edit_buf.clipboard_text()));
             }
             "x" if m.control => {
-                let text = if self.edit_buf.has_selection() {
-                    self.edit_buf.selected_text()
-                } else {
-                    self.edit_buf.text.clone()
-                };
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                if self.edit_buf.has_selection() {
-                    self.edit_buf.insert("");
-                } else {
-                    self.edit_buf.text.clear();
-                    self.edit_buf.caret = 0;
-                    self.edit_buf.anchor = 0;
-                }
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.edit_buf.cut()));
             }
             "v" if m.control => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
@@ -2645,6 +2913,9 @@ impl FilesApp {
                     None => return,
                 }
             }
+        }
+        if matches!(edit, Edit::SettingsSearch) {
+            self.settings_query = self.edit_buf.text.clone();
         }
         if matches!(edit, Edit::Palette) || matches!(edit, Edit::Address) {
             self.palette_sel = 0;
@@ -2686,6 +2957,13 @@ impl FilesApp {
                 let (items, dest, cut) = (items.clone(), dest.clone(), *cut);
                 self.start_transfer(items, dest, cut, Conflict::KeepBoth, cx);
             }
+            Some(Dialog::MergeReview { items, dest, cut, .. }) => {
+                let (items, dest, cut) = (items.clone(), dest.clone(), *cut);
+                self.start_transfer(items, dest, cut, Conflict::KeepBoth, cx);
+            }
+            Some(Dialog::JournalRecover { .. }) => self.resume_journal(cx),
+            Some(Dialog::UpdateArchive { .. }) => self.update_archive(cx),
+            Some(Dialog::RestoreTo { .. }) => self.confirm_restore_to(cx),
             Some(Dialog::BulkRename { .. }) => self.apply_bulk_rename(cx),
             Some(Dialog::SelectPattern { .. }) => self.apply_select_pattern(cx),
             Some(Dialog::PickFolder { .. }) => self.pick_folder_confirm(cx),
@@ -2698,10 +2976,89 @@ impl FilesApp {
         }
     }
 
+    pub fn dialog_tab(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        let n = self.dialog_btn_count.get();
+        if n == 0 {
+            return;
+        }
+        let cur = if self.dialog_btn == usize::MAX { n - 1 } else { self.dialog_btn.min(n - 1) };
+        self.dialog_btn = if backwards { (cur + n - 1) % n } else { (cur + 1) % n };
+        cx.notify();
+    }
+
+    pub fn activate_dialog_button(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let n = self.dialog_btn_count.get();
+        let ix = if self.dialog_btn == usize::MAX {
+            n.saturating_sub(1)
+        } else {
+            self.dialog_btn
+        };
+        let cancel = ix == 0
+            && matches!(
+                self.dialog.as_ref(),
+                Some(
+                    Dialog::ConfirmDelete(_)
+                        | Dialog::ConfirmTrash(_)
+                        | Dialog::BulkRename { .. }
+                        | Dialog::SelectPattern { .. }
+                        | Dialog::Conflict { .. }
+                        | Dialog::MergeReview { .. }
+                        | Dialog::PickFolder { .. }
+                        | Dialog::RestoreTo { .. }
+                        | Dialog::UpdateArchive { .. }
+                        | Dialog::JournalRecover { .. }
+                        | Dialog::ConfirmClose
+                        | Dialog::ConfirmQuitTransfer
+                )
+            );
+        if cancel {
+            self.dialog = None;
+            self.edit = None;
+            cx.notify();
+            return;
+        }
+        match self.dialog.as_ref() {
+            Some(Dialog::ConfirmDelete(paths)) => {
+                let paths = paths.clone();
+                self.delete_permanent(paths, cx);
+            }
+            Some(Dialog::ConfirmTrash(paths)) => {
+                let paths = paths.clone();
+                self.trash_paths(paths, cx);
+            }
+            Some(Dialog::ConfirmQuitTransfer) => {
+                self.cancel_transfers();
+                self.allow_close = true;
+                self.dialog = None;
+                self.flush_save();
+                window.remove_window();
+                cx.notify();
+            }
+            Some(Dialog::ConfirmClose) => {
+                self.allow_close = true;
+                self.dialog = None;
+                self.flush_save();
+                window.remove_window();
+                cx.notify();
+            }
+            Some(_) => self.confirm_dialog(cx),
+            None => {}
+        }
+    }
+
     pub fn on_escape(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.as_mut() {
+            if menu.open_sub.is_some() {
+                menu.open_sub = None;
+                menu.sub_focus = None;
+                cx.notify();
+                return;
+            }
+        }
         if self.menu.is_some() || self.dialog.is_some() {
             self.menu = None;
             self.dialog = None;
+            self.edit = None;
             cx.notify();
         } else if self.pane().search.is_some() || !self.pane().filter.is_empty() || self.pane().type_filter != TypeFilter::All {
             self.exit_search(cx);
@@ -2857,7 +3214,7 @@ impl FilesApp {
             cx.notify();
             return;
         }
-        self.dialog = Some(Dialog::Tags);
+        self.set_dialog(Dialog::Tags);
         self.start_edit(Edit::TagName, String::new(), cx);
     }
 
@@ -2876,7 +3233,7 @@ impl FilesApp {
             self.cfg.custom_tags.push(name.to_string());
             self.cfg.save();
         }
-        self.dialog = Some(Dialog::Tags);
+        self.set_dialog(Dialog::Tags);
         self.start_edit(Edit::TagName, String::new(), cx);
     }
 
@@ -2893,7 +3250,7 @@ impl FilesApp {
             return;
         }
         let path = self.pane().path.clone();
-        self.dialog = Some(Dialog::DiskUsage { path: path.clone(), rows: None });
+        self.set_dialog(Dialog::DiskUsage { path: path.clone(), rows: None });
         cx.notify();
         cx.spawn(async move |this, cx| {
             let rows = cx.background_executor().spawn({
@@ -3146,7 +3503,7 @@ impl FilesApp {
         let Some(path) = self.selected_file() else { return };
         let title = format!("Hex dump · {}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let body = fsops::hex_dump(&path, 4096);
-        self.dialog = Some(Dialog::Info { title, rows: Vec::new(), body });
+        self.set_dialog(Dialog::Info { title, rows: Vec::new(), body });
         cx.notify();
     }
 
@@ -3160,7 +3517,7 @@ impl FilesApp {
             self.say("Install meld, kompare or kdiff3 to compare files");
             return;
         };
-        let ok = std::process::Command::new(bin).arg(&paths[0]).arg(&paths[1]).spawn().is_ok();
+        let ok = crate::cmd::Command::new(bin).arg(&paths[0]).arg(&paths[1]).spawn().is_ok();
         if !ok {
             self.say(format!("Couldn't start {bin}"));
         }
@@ -3272,7 +3629,7 @@ impl FilesApp {
         let props = fsops::props_for(&paths);
         let key = paths.clone();
         let hash_path = (paths.len() == 1 && paths[0].is_file()).then(|| paths[0].clone());
-        self.dialog = Some(Dialog::Properties {
+        self.set_dialog(Dialog::Properties {
             paths: paths.clone(),
             props,
             total: None,
@@ -3378,7 +3735,7 @@ impl FilesApp {
     }
 
     pub fn open_select_pattern(&mut self, cx: &mut Context<Self>) {
-        self.dialog = Some(Dialog::SelectPattern { pattern: "*.".into() });
+        self.set_dialog(Dialog::SelectPattern { pattern: "*.".into() });
         self.start_edit(Edit::SelectPattern, "*.".into(), cx);
     }
 
@@ -3688,9 +4045,13 @@ impl FilesApp {
         }
         if band.dragged {
             let hits = self.items_in_band(&band);
-            let mut sel = band.base.clone();
-            sel.extend(hits);
             if let Some(p) = self.tabs.get_mut(self.active).and_then(|t| t.panes.get_mut(band.pane)) {
+                let mut sel = band.base.clone();
+                for ix in hits {
+                    if let Some(path) = p.path_at(ix) {
+                        sel.insert(path);
+                    }
+                }
                 p.selected = sel;
             }
         }
@@ -3947,6 +4308,19 @@ impl FilesApp {
 
 pub fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+/// One file is named; several files stay a count.
+pub fn named_items(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        let name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| paths[0].display().to_string());
+        format!("\"{name}\"")
+    } else {
+        format!("{} items", paths.len())
+    }
 }
 
 fn read_text_preview(path: &PathBuf, size: u64) -> Option<String> {
