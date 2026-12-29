@@ -1090,44 +1090,128 @@ fn load_for_thumbnail(path: &Path, kind: ThumbKind, tmp: &Path) -> Option<image:
     }
 }
 
-fn run_appimage_extract(app: &Path, work: &Path, pattern: &str) -> bool {
-    let mut cmd = if which("timeout").is_some() {
-        let mut c = Command::new("timeout");
-        c.args(["8"]);
-        c.arg(app);
-        c
-    } else {
-        Command::new(app)
+/// Type-2 AppImages are ELF files with the squashfs image appended. The payload
+/// starts right after the section header table. Never execute the file to read it.
+fn appimage_squashfs_offset(path: &Path) -> Option<u64> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 64];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[..4] != b"\x7fELF" || &hdr[8..11] != b"AI\x02" {
+        return None;
+    }
+    let le = hdr[5] == 1;
+    let u16_at = |i: usize| {
+        let b = [hdr[i], hdr[i + 1]];
+        if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
     };
-    cmd.args(["--appimage-extract", pattern])
-        .current_dir(work)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let (shoff, shentsize, shnum) = if hdr[4] == 2 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&hdr[40..48]);
+        let shoff = if le { u64::from_le_bytes(b) } else { u64::from_be_bytes(b) };
+        (shoff, u16_at(58) as u64, u16_at(60) as u64)
+    } else if hdr[4] == 1 {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&hdr[32..36]);
+        let shoff = if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) } as u64;
+        (shoff, u16_at(46) as u64, u16_at(48) as u64)
+    } else {
+        return None;
+    };
+    if shoff == 0 || shentsize == 0 || shnum == 0 {
+        return None;
+    }
+    let offset = shoff.checked_add(shentsize.checked_mul(shnum)?)?;
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    matches!(&magic, b"hsqs" | b"sqsh" | b"shsq" | b"qshs").then_some(offset)
+}
+
+fn safe_archive_member(name: &Path) -> Option<PathBuf> {
+    if name.as_os_str().is_empty() || name.is_absolute() {
+        return None;
+    }
+    if name.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(name.to_path_buf())
+}
+
+fn extract_appimage_members(app: &Path, offset: u64, work: &Path, members: &[PathBuf]) -> bool {
+    if members.is_empty() {
+        return false;
+    }
+    if which("unsquashfs").is_some() {
+        let mut cmd = Command::new("unsquashfs");
+        cmd.args(["-q", "-f", "-no-xattrs", "-o", &offset.to_string(), "-d"]).arg(work).arg(app);
+        for member in members {
+            cmd.arg(member);
+        }
+        return cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    }
+    // 7z reads the embedded squashfs and does not run the AppImage.
+    if which("7z").is_some() || which("7za").is_some() {
+        let bin = if which("7z").is_some() { "7z" } else { "7za" };
+        let mut cmd = Command::new(bin);
+        cmd.args(["x", "-y", "-bd", &format!("-o{}", work.display())]).arg(app);
+        for member in members {
+            cmd.arg(member);
+        }
+        return cmd.output().map(|o| o.status.success()).unwrap_or(false);
+    }
+    false
+}
+
+fn appimage_root_icons(app: &Path) -> Vec<PathBuf> {
+    let bin = if which("7z").is_some() {
+        "7z"
+    } else if which("7za").is_some() {
+        "7za"
+    } else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(bin).args(["l", "-ba", "-slt"]).arg(app).output() else { return Vec::new() };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some(name) = line.strip_prefix("Path = ") else { continue };
+        let path = Path::new(name);
+        if path.components().count() != 1 {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if (ext == "png" || ext == "svg") && safe_archive_member(path).is_some() {
+            names.push(path.to_path_buf());
+        }
+    }
+    names
 }
 
 fn load_appimage_icon(path: &Path, tmp: &Path) -> Option<image::DynamicImage> {
     if !is_appimage(path) {
         return None;
     }
+    let offset = appimage_squashfs_offset(path)?;
     let work = tmp.with_extension("appimg");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).ok()?;
-    let extracted = work.join("squashfs-root");
-    let _ = run_appimage_extract(path, &work, ".DirIcon");
-    let diricon = extracted.join(".DirIcon");
+    let mut members = vec![PathBuf::from(".DirIcon")];
+    members.extend(appimage_root_icons(path));
+    let _ = extract_appimage_members(path, offset, &work, &members);
+    let diricon = work.join(".DirIcon");
     if let Ok(target) = fs::read_link(&diricon) {
-        if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-            let _ = run_appimage_extract(path, &work, name);
+        if let Some(member) = safe_archive_member(&target) {
+            let _ = extract_appimage_members(path, offset, &work, &[member]);
         }
     }
-    let _ = run_appimage_extract(path, &work, "*.png");
-    let _ = run_appimage_extract(path, &work, "*.svg");
     let mut candidates = Vec::new();
     if diricon.exists() {
         candidates.push(diricon.clone());
     }
-    if let Ok(rd) = fs::read_dir(&extracted) {
+    if let Ok(rd) = fs::read_dir(&work) {
         for item in rd.flatten() {
             let p = item.path();
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -6430,6 +6514,23 @@ Bit depth                                : 32 bits
         // The play triangle sits in the middle; a garbled gear filled the corners.
         let corner = img.get_pixel(2, 2)[3];
         assert!(corner < 20, "corner should stay empty, alpha {corner}");
+    }
+
+    #[test]
+    fn browsing_an_appimage_does_not_execute_it() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmpdir("appimage-exec");
+        unsafe {
+            std::env::set_var("HOME", &d);
+            std::env::set_var("XDG_CACHE_HOME", d.join("cache"));
+        }
+        let marker = d.join("ran");
+        let app = d.join("marker.AppImage");
+        fs::write(&app, format!("#!/bin/sh\necho ran > '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = make_thumbnail(&app);
+        assert!(!marker.exists(), "thumbnail extraction executed the AppImage");
+        let _ = fs::remove_dir_all(&d);
     }
 }
 
