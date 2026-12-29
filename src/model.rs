@@ -395,13 +395,22 @@ impl Pane {
                 }
             }
             self.rebuild(o);
-            self.select_paths(&keep);
+            self.select_paths_quietly(&keep);
             self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
             return;
         }
         match fsops::read_dir(&self.path, o.show_hidden, o.show_tags) {
             Ok(mut entries) => {
                 fsops::sort(&mut entries, o.sort_key, o.sort_asc, o.folders_first, o.hidden_last);
+                if self.in_trash() {
+                    fsops::annotate_trash(&mut entries);
+                    if o.sort_key == fsops::SortKey::Kind {
+                        entries.sort_by(|a, b| a.origin.cmp(&b.origin).then_with(|| a.lname.cmp(&b.lname)));
+                        if !o.sort_asc {
+                            entries.reverse();
+                        }
+                    }
+                }
                 self.all = entries;
                 self.error = None;
             }
@@ -411,7 +420,7 @@ impl Pane {
             }
         }
         self.rebuild(o);
-        self.select_paths(&keep);
+        self.select_paths_quietly(&keep);
         self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
     }
 
@@ -424,11 +433,13 @@ impl Pane {
         } else {
             self.rebuild(o);
         }
-        self.select_paths(&keep);
+        self.select_paths_quietly(&keep);
     }
 
     /// Recomputes `entries` from `all` and the quick filter (not used while showing search results).
     pub fn rebuild(&mut self, o: &ViewOpts) {
+        let keep = self.selected_paths();
+        let cursor = self.cursor.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
         let q = self.filter.to_lowercase();
         self.entries = self
             .all
@@ -436,11 +447,9 @@ impl Pane {
             .filter(|e| self.type_filter.matches(e) && (q.is_empty() || e.lname.contains(&q)))
             .cloned()
             .collect();
-        self.selected.retain(|i| *i < self.entries.len());
-        if self.cursor.is_some_and(|i| i >= self.entries.len()) {
-            self.cursor = None;
-        }
         self.rebuild_visual(o.group_by, self.list_cols.max(1));
+        self.select_paths_quietly(&keep);
+        self.cursor = cursor.and_then(|p| self.entries.iter().position(|e| e.path == p));
     }
 
     pub fn rebuild_visual(&mut self, group_by: GroupBy, cols: usize) {
@@ -492,6 +501,15 @@ impl Pane {
     }
 
     pub fn select_paths(&mut self, paths: &[PathBuf]) {
+        self.select_paths_with_scroll(paths, true);
+    }
+
+    /// Restores a selection after a reload or filter without jumping the view back.
+    pub fn select_paths_quietly(&mut self, paths: &[PathBuf]) {
+        self.select_paths_with_scroll(paths, false);
+    }
+
+    fn select_paths_with_scroll(&mut self, paths: &[PathBuf], scroll: bool) {
         self.selected = self
             .entries
             .iter()
@@ -502,7 +520,14 @@ impl Pane {
         if let Some(first) = self.selected.iter().next().copied() {
             self.anchor = Some(first);
             self.cursor = Some(first);
-            self.scroll.scroll_to_item(self.visual_row_of(first), gpui::ScrollStrategy::Nearest);
+            if scroll {
+                self.scroll.scroll_to_item(self.visual_row_of(first), gpui::ScrollStrategy::Nearest);
+            }
+        } else {
+            self.anchor = None;
+            if self.cursor.is_some_and(|i| i >= self.entries.len()) {
+                self.cursor = None;
+            }
         }
     }
 
@@ -750,6 +775,7 @@ pub enum Dialog {
     ConfirmDelete(Vec<PathBuf>),
     ConfirmTrash(Vec<PathBuf>),
     ConfirmClose,
+    ConfirmQuitTransfer,
     Conflict { items: Vec<PathBuf>, dest: PathBuf, cut: bool, names: Vec<String> },
     PickFolder {
         title: String,
@@ -1731,6 +1757,8 @@ mod tests {
                 thumb_kind: None,
                 tags: Vec::new(),
                 subtitle: "".into(),
+                origin: "".into(),
+                deleted: None,
                 hidden: false,
                 lname: format!("f{i}"),
             })

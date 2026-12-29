@@ -5,7 +5,7 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 use gpui::{
     Animation, AnimationExt, SpringAnimation, SpringConfig, ease_out_quint,
     AnyElement, Context, Div, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window, anchored,
-    deferred, div, img, prelude::*, px, relative, rgb, rgba, svg,
+    deferred, div, img, prelude::*, px, relative, rgb, rgba,
 };
 
 use crate::app::{FilesApp, plural};
@@ -67,18 +67,9 @@ pub fn icon_named(name: &str, size: f32, color: u32) -> Option<AnyElement> {
     };
     path.map(|p| {
         let svg_file = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-        if svg_file && fsops::svg_is_monochrome(&p) {
-            // Draw action icons at the requested size and tint them, so thin strokes stay intact.
-            svg()
-                .external_path(p.to_string_lossy().into_owned())
-                .w(px(size))
-                .h(px(size))
-                .flex_none()
-                .text_color(rgb(color))
-                .into_any_element()
-        } else {
-            img(p).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
-        }
+        let tint = (svg_file && fsops::svg_is_monochrome(&p)).then_some(color);
+        let shown = fsops::display_icon(&p, (size * 2.0).round() as u32, tint);
+        img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
     })
 }
 
@@ -1455,6 +1446,29 @@ impl FilesApp {
                             .child(dialog_button(t, "dlg-delete", "Delete", true).on_click(cx.listener(
                                 move |this, _, _, cx| this.delete_permanent(paths.clone(), cx),
                             ))),
+                    )
+            }
+            Dialog::ConfirmQuitTransfer => {
+                card.child(div().text_lg().child("A transfer is still running"))
+                    .child(div().text_color(rgb(t.dim)).child("Quitting now can leave a partial copy or move."))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(dialog_button(t, "dlg-stay-transfer", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })))
+                            .child(dialog_button(t, "dlg-quit-transfer", "Quit", true).on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_transfers();
+                                this.allow_close = true;
+                                this.dialog = None;
+                                this.flush_save();
+                                window.remove_window();
+                                cx.notify();
+                            }))),
                     )
             }
             Dialog::ConfirmClose => {

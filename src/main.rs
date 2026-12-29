@@ -101,7 +101,7 @@ fn main() {
         // so typing is delivered to the text field instead.
         macro_rules! k {
             ($keys:expr, $action:expr) => {
-                KeyBinding::new($keys, $action, Some("KFiles && !Editing"))
+                KeyBinding::new($keys, $action, Some("KFiles && !Editing && !Dialog"))
             };
         }
         cx.bind_keys([
@@ -115,7 +115,7 @@ fn main() {
             k!("end", SelectLast),
             k!("ctrl-a", SelectAll),
             k!("enter", OpenSelected),
-            k!("backspace", GoBack),
+            KeyBinding::new("backspace", GoBack, Some("KFiles && !Editing && !Dialog && !TypeAhead")),
             k!("alt-left", GoBack),
             k!("alt-right", GoForward),
             k!("alt-up", GoUp),
@@ -155,7 +155,7 @@ fn main() {
             k!("ctrl-6", ViewAdaptive),
             k!("ctrl-shift-t", ReopenTab),
             k!("ctrl-shift-e", SmartExtract),
-            k!("space", TogglePreview),
+            KeyBinding::new("space", TogglePreview, Some("KFiles && !Editing && !Dialog && !TypeAhead")),
             k!("ctrl-shift-p", OpenPalette),
             k!("f4", OpenTerminal),
             k!("ctrl-shift-c", CopyPath),
@@ -169,8 +169,6 @@ fn main() {
             k!("f11", TogglePreview),
             KeyBinding::new("ctrl-q", Quit, None),
         ]);
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
-
         open_files_window(start_paths, background, cx);
         cx.activate(true);
     });
@@ -227,7 +225,11 @@ fn open_files_window_with(
             window.on_window_should_close(cx, move |_, cx| {
                 close_view
                     .update(cx, |this, cx| {
-                        if this.allow_close || !this.cfg.confirm_close_tabs || this.tabs.len() <= 1 {
+                        if this.transfer_running() && !this.allow_close {
+                            this.dialog = Some(crate::model::Dialog::ConfirmQuitTransfer);
+                            cx.notify();
+                            false
+                        } else if this.allow_close || !this.cfg.confirm_close_tabs || this.tabs.len() <= 1 {
                             this.flush_save();
                             true
                         } else {

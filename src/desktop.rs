@@ -260,27 +260,16 @@ pub fn install_desktop_entry() {
     }
 }
 
-/// Older copies and AppImage integration can leave a second launcher named Files or kfile.
-/// Keep `kfiles.desktop` and drop the extras.
+/// Older kfiles builds wrote these launcher filenames. Never delete a desktop file
+/// just because its Name is Files: that is also GNOME Files / Nautilus.
+const OLD_LAUNCHERS: &[&str] = &["kfile.desktop", "files-x86_64-ver-1.desktop"];
+
+/// Keep `kfiles.desktop` and drop only the launcher files this app used to install.
 fn remove_duplicate_launchers(apps: &Path) {
-    let Ok(entries) = fs::read_dir(apps) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.file_name().and_then(|n| n.to_str()) == Some(DESKTOP_ID) {
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else { continue };
-        let ours = text.lines().any(|line| {
-            matches!(
-                line,
-                "Name=kfiles" | "Name=kfile" | "Name=Files" | "StartupWMClass=kfiles" | "StartupWMClass=kfile"
-            )
-        });
-        if ours {
-            let _ = fs::remove_file(&path);
+    for name in OLD_LAUNCHERS {
+        let path = apps.join(name);
+        if path.is_file() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -668,11 +657,15 @@ mod tests {
         fs::write(dir.join("kfiles.desktop"), "Name=kfiles\n").unwrap();
         fs::write(dir.join("kfile.desktop"), "Name=kfile\n").unwrap();
         fs::write(dir.join("files-x86_64-ver-1.desktop"), "Name=Files\nStartupWMClass=kfiles\n").unwrap();
+        fs::write(dir.join("org.gnome.Nautilus.desktop"), "Name=Files\n").unwrap();
+        fs::write(dir.join("other-app.desktop"), "Name=Other\n\n[Desktop Action Files]\nName=Files\n").unwrap();
         fs::write(dir.join("dolphin.desktop"), "Name=Dolphin\n").unwrap();
         remove_duplicate_launchers(&dir);
         assert!(dir.join("kfiles.desktop").exists());
         assert!(!dir.join("kfile.desktop").exists());
         assert!(!dir.join("files-x86_64-ver-1.desktop").exists());
+        assert!(dir.join("org.gnome.Nautilus.desktop").exists());
+        assert!(dir.join("other-app.desktop").exists());
         assert!(dir.join("dolphin.desktop").exists());
         let _ = fs::remove_dir_all(&dir);
     }

@@ -19,10 +19,12 @@ mime_guess = "2"
 md5 = "0.7"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 png = "0.18"
+resvg = "0.51"               # rasterize theme SVGs; GPUI's SVG painter mangles Fluent paths
 notify = "6"                # inotify-based live refresh                 # freedesktop thumbnail cache keys
 rustix = { version = "1", features = ["fs"] }   # statvfs for drive usage
 wl-clipboard-rs = "0.9"     # file copy/paste with Dolphin and other Wayland apps
 zbus = "5.19"               # FileManager1, single-instance, KDE/GNOME desktop requests
+x11rb = "0.13"              # X11 clipboard targets, including cut/copy
 
 [profile.release]
 opt-level = 3

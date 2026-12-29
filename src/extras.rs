@@ -463,6 +463,21 @@ impl FilesApp {
         cx.notify();
     }
 
+    pub fn type_ahead_backspace(&mut self, cx: &mut Context<Self>) {
+        if !self.type_ahead_active() {
+            return;
+        }
+        self.ta_buf.pop();
+        self.ta_time = Some(Instant::now());
+        if self.ta_buf.is_empty() {
+            self.ta_time = None;
+            cx.notify();
+            return;
+        }
+        let q = self.ta_buf.clone();
+        self.type_ahead_query(&q, false, cx);
+    }
+
     pub fn type_ahead(&mut self, ch: &str, cx: &mut Context<Self>) {
         let now = Instant::now();
         if self.ta_time.is_none_or(|t| now.duration_since(t) > Duration::from_millis(1000)) {
@@ -481,6 +496,10 @@ impl FilesApp {
         }
         let q = self.ta_buf.clone();
         let from_next = cycle || q.chars().count() == 1;
+        self.type_ahead_query(&q, from_next, cx);
+    }
+
+    fn type_ahead_query(&mut self, q: &str, from_next: bool, cx: &mut Context<Self>) {
         let show_ext = self.cfg.show_extensions;
         let cols = match self.layout() {
             ViewMode::Grid | ViewMode::List | ViewMode::Cards => self.grid_cols.max(1),
@@ -493,7 +512,7 @@ impl FilesApp {
             .iter()
             .map(|e| fsops::display_name(&e.name, e.is_dir, show_ext).to_lowercase())
             .collect();
-        let found = type_ahead_find(&names, self.pane().cursor, &q, from_next);
+        let found = type_ahead_find(&names, self.pane().cursor, q, from_next);
         let Some(ix) = found else { return };
         let p = self.pane_mut();
         p.rebuild_visual(group, cols);

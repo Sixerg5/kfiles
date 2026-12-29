@@ -5,12 +5,12 @@ use std::{
     ops::Range,
     time::Duration,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use gpui::{
     Animation, AnimationExt, SpringAnimation, SpringConfig, ease_out_quint, pulsating_between,
-    AnyElement, deferred, rgba, ClickEvent, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, IntoElement,
+    AnyElement, deferred, rgba, canvas, ClickEvent, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, IntoElement,
     Rgba,
     DragMoveEvent, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, ObjectFit, Point, Render,
     ScrollEvent, SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgb, uniform_list,
@@ -34,20 +34,94 @@ const COL_W: f32 = 240.0;
 // Small building blocks
 // ----------------------------------------------------------------------------------------------
 
-fn textbuf_el(buf: &TextBuf, t: &Theme) -> Div {
+fn text_prefix_width(window: &Window, text: &str, chars: usize) -> f32 {
+    let prefix: String = text.chars().take(chars).collect();
+    if prefix.is_empty() {
+        return 0.0;
+    }
+    let style = window.text_style();
+    let run = gpui::TextRun {
+        len: prefix.len(),
+        font: style.font(),
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window.text_system().layout_line(&prefix, style.font_size.to_pixels(window.rem_size()), &[run], None);
+    f32::from(layout.width)
+}
+
+fn caret_at_x(window: &Window, text: &str, x: f32) -> usize {
+    if text.is_empty() || x <= 0.0 {
+        return 0;
+    }
+    let style = window.text_style();
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: style.font(),
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let layout = window.text_system().layout_line(text, style.font_size.to_pixels(window.rem_size()), &[run], None);
+    let byte = layout.index_for_x(px(x)).unwrap_or(text.len()).min(text.len());
+    text[..byte].chars().count()
+}
+
+static EDIT_FIELD: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn textbuf_el(buf: &TextBuf, t: &Theme, window: &Window, scroll: f32, cx: &mut Context<FilesApp>) -> impl IntoElement {
     let (before, sel, after) = buf.parts();
-    let mut d = div().flex().flex_row().items_center().overflow_hidden().whitespace_nowrap().child(before);
+    let _ = window;
+
+    let mut d = div().flex().flex_row().items_center().whitespace_nowrap().ml(px(-scroll)).child(before);
     if buf.has_selection() {
         d = d.child(div().bg(rgb(t.accent)).text_color(rgb(0x101010)).child(sel));
     } else {
         d = d.child(div().w(px(1.5)).h(px(16.)).flex_none().bg(rgb(t.text)));
     }
-    d.child(after)
+    div()
+        .id("text-field")
+        .w_full()
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                let left = EDIT_FIELD.lock().ok().and_then(|g| *g).map(|(l, _)| l).unwrap_or(f32::from(ev.position.x));
+                let x = f32::from(ev.position.x) - left + this.edit_scroll;
+                let caret = caret_at_x(window, &this.edit_buf.text, x);
+                this.edit_buf.set_caret(caret, ev.modifiers.shift);
+                this.edit_drag = true;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .child(
+            canvas(
+                |_, _, _| (),
+                |bounds, _, _, _| {
+                    if let Ok(mut field) = EDIT_FIELD.lock() {
+                        *field = Some((f32::from(bounds.origin.x), f32::from(bounds.size.width)));
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(d.child(after))
 }
 
 fn icon_el(icon: &Option<Arc<Path>>, is_dir: bool, size: f32, t: &Theme) -> AnyElement {
     match icon {
-        Some(p) => img(p.clone()).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element(),
+        Some(p) => {
+            let svg_file = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+            let tint = (svg_file && fsops::svg_is_monochrome(p)).then_some(t.text);
+            let shown = fsops::display_icon(p, (size * 2.0).round().max(32.0) as u32, tint);
+            img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
+        }
         None => div()
             .w(px(size * 0.8))
             .h(px(size * 0.65))
@@ -192,14 +266,19 @@ fn cmd_button(t: Theme, alpha: f32, id: &'static str, icon: &str, label: &'stati
 }
 
 fn icon_cmd(t: Theme, alpha: f32, id: &'static str, icon: &str, fallback: &'static str, enabled: bool, active: bool) -> Stateful<Div> {
-    let inner = icon_named(icon, 22., t.text).unwrap_or_else(|| div().text_xs().child(fallback).into_any_element());
+    let icon_el = icon_named(icon, 22., t.text).or_else(|| {
+        (icon == "edit-rename").then(|| icon_named("document-edit", 22., t.text)).flatten()
+    });
+    let missing = icon_el.is_none();
+    let inner = icon_el.unwrap_or_else(|| div().text_xs().px_1().child(fallback).into_any_element());
     div()
         .id(id)
         .flex()
         .items_center()
         .justify_center()
         .flex_none()
-        .w(px(34.))
+        .when(!missing, |d| d.w(px(34.)))
+        .when(missing, |d| d.min_w(px(34.)).px_1())
         .h(px(34.))
         .rounded_lg()
         .when(!enabled, |d| d.opacity(0.38))
@@ -253,6 +332,7 @@ struct RowCtx {
     cursor: bool,
     cut: bool,
     rename: Option<TextBuf>,
+    edit_scroll: f32,
     drag: Arc<Vec<PathBuf>>,
     searching: bool,
     icon_px: f32,
@@ -406,27 +486,35 @@ fn wire_entry(mut el: Stateful<Div>, ix: usize, e: &Entry, c: &RowCtx, cx: &mut 
 
 fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
     el.on_action(cx.listener(|this, _: &MoveUp, _, cx| {
+        if this.dialog.is_some() { return; }
         if this.menu.is_some() { this.menu_nav(MenuKey::Up, cx) } else { this.move_vertical(-1, false, cx) }
     }))
     .on_action(cx.listener(|this, _: &MoveDown, _, cx| {
+        if this.dialog.is_some() { return; }
         if this.menu.is_some() { this.menu_nav(MenuKey::Down, cx) } else { this.move_vertical(1, false, cx) }
     }))
     .on_action(cx.listener(|this, _: &MoveLeft, _, cx| {
+        if this.dialog.is_some() { return; }
         if this.menu.is_some() { this.menu_nav(MenuKey::Left, cx) } else { this.move_horizontal(-1, cx) }
     }))
     .on_action(cx.listener(|this, _: &MoveRight, _, cx| {
+        if this.dialog.is_some() { return; }
         if this.menu.is_some() { this.menu_nav(MenuKey::Right, cx) } else { this.move_horizontal(1, cx) }
     }))
     .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
-        if this.menu.is_some() { this.menu_nav(MenuKey::Enter, cx) } else { this.open_selected(cx) }
+        if this.dialog.is_some() { this.confirm_dialog(cx); }
+        else if this.menu.is_some() { this.menu_nav(MenuKey::Enter, cx) }
+        else { this.open_selected(cx) }
     }))
-    .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.move_vertical(-1, true, cx)))
-    .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.move_vertical(1, true, cx)))
-    .on_action(cx.listener(|this, _: &SelectFirst, _, cx| this.select_edge(false, cx)))
-    .on_action(cx.listener(|this, _: &SelectLast, _, cx| this.select_edge(true, cx)))
-    .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+    .on_action(cx.listener(|this, _: &ExtendUp, _, cx| { if this.dialog.is_none() { this.move_vertical(-1, true, cx) } }))
+    .on_action(cx.listener(|this, _: &ExtendDown, _, cx| { if this.dialog.is_none() { this.move_vertical(1, true, cx) } }))
+    .on_action(cx.listener(|this, _: &SelectFirst, _, cx| { if this.dialog.is_none() { this.select_edge(false, cx) } }))
+    .on_action(cx.listener(|this, _: &SelectLast, _, cx| { if this.dialog.is_none() { this.select_edge(true, cx) } }))
+    .on_action(cx.listener(|this, _: &SelectAll, _, cx| { if this.dialog.is_none() { this.select_all(cx) } }))
     .on_action(cx.listener(|this, _: &GoUp, _, cx| this.go_up(cx)))
-    .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
+    .on_action(cx.listener(|this, _: &GoBack, _, cx| {
+        if this.dialog.is_none() && !this.type_ahead_active() { this.go_back(cx) }
+    }))
     .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
     .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
     .on_action(cx.listener(|this, _: &NewTab, _, cx| this.new_tab(cx)))
@@ -443,12 +531,12 @@ fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
         this.switch_tab((this.active + n - 1) % n, cx)
     }))
     .on_action(cx.listener(|this, _: &ToggleHidden, _, cx| this.toggle_hidden(cx)))
-    .on_action(cx.listener(|this, _: &TrashSelected, _, cx| this.trash_selected(cx)))
-    .on_action(cx.listener(|this, _: &DeletePermanent, _, cx| this.ask_delete_permanent(cx)))
-    .on_action(cx.listener(|this, _: &Cut, _, cx| this.copy_selection(true, cx)))
-    .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selection(false, cx)))
-    .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
-    .on_action(cx.listener(|this, _: &Rename, _, cx| this.begin_rename(cx)))
+    .on_action(cx.listener(|this, _: &TrashSelected, _, cx| { if this.dialog.is_none() { this.trash_selected(cx) } }))
+    .on_action(cx.listener(|this, _: &DeletePermanent, _, cx| { if this.dialog.is_none() { this.ask_delete_permanent(cx) } }))
+    .on_action(cx.listener(|this, _: &Cut, _, cx| { if this.dialog.is_none() { this.copy_selection(true, cx) } }))
+    .on_action(cx.listener(|this, _: &Copy, _, cx| { if this.dialog.is_none() { this.copy_selection(false, cx) } }))
+    .on_action(cx.listener(|this, _: &Paste, _, cx| { if this.dialog.is_none() { this.paste(cx) } }))
+    .on_action(cx.listener(|this, _: &Rename, _, cx| { if this.dialog.is_none() { this.begin_rename(cx) } }))
     .on_action(cx.listener(|this, _: &NewFolder, _, cx| this.new_item(NewKind::Folder, cx)))
     .on_action(cx.listener(|this, _: &NewFile, _, cx| this.new_item(NewKind::File, cx)))
     .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
@@ -463,7 +551,9 @@ fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
         this.start_edit(Edit::Address, f, cx)
     }))
     .on_action(cx.listener(|this, _: &SearchContents, _, cx| this.start_content_search(cx)))
-    .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+    .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+        if this.dialog.is_none() && !this.type_ahead_active() { this.toggle_preview(cx) }
+    }))
     .on_action(cx.listener(|this, _: &ToggleDual, _, cx| this.toggle_dual(cx)))
     .on_action(cx.listener(|this, _: &SwitchPane, _, cx| this.switch_pane(cx)))
     .on_action(cx.listener(|this, _: &CopyToOther, _, cx| this.to_other_pane(false, cx)))
@@ -483,6 +573,7 @@ fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
     .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(1, cx)))
     .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(-1, cx)))
     .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.zoom_reset(cx)))
+    .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
     .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
         this.dialog = if matches!(this.dialog.as_ref(), Some(Dialog::Settings)) {
             None
@@ -544,7 +635,18 @@ impl Render for FilesApp {
         } else {
             Some(self.render_tabs(cx))
         };
-        let toolbar = self.render_toolbar(cx);
+        if self.edit.is_some() {
+            let field_w = EDIT_FIELD.lock().ok().and_then(|g| *g).map(|(_, w)| w).unwrap_or(240.0);
+            let caret_x = text_prefix_width(window, &self.edit_buf.text, self.edit_buf.caret);
+            if caret_x < self.edit_scroll {
+                self.edit_scroll = caret_x;
+            } else if caret_x > self.edit_scroll + field_w - 8.0 {
+                self.edit_scroll = (caret_x - field_w + 8.0).max(0.0);
+            }
+        } else {
+            self.edit_scroll = 0.0;
+        }
+        let toolbar = self.render_toolbar(window, cx);
         let cmdbar = if self.cfg.show_command_bar { Some(self.render_commandbar(cx)) } else { None };
         let sidebar = self.render_sidebar(cx);
         let settings_page = if settings_open { Some(self.render_settings_page(cx)) } else { None };
@@ -570,7 +672,7 @@ impl Render for FilesApp {
         let status = if self.cfg.status_bar { Some(self.render_status(cx)) } else { None };
         let menu = self.render_menu(window, cx);
         let dialog = self.render_dialog(cx);
-        let palette = self.render_palette(cx);
+        let palette = self.render_palette(window, cx);
         let recent_dirs = self.render_recent_dirs(cx);
         let center = self.render_status_center(cx);
 
@@ -585,7 +687,13 @@ impl Render for FilesApp {
         }
 
         let root = div()
-            .key_context(if self.edit.is_some() { "KFiles Editing" } else { "KFiles" })
+            .key_context(match (self.edit.is_some(), self.dialog.is_some(), self.type_ahead_active()) {
+                (true, true, _) => "KFiles Editing Dialog",
+                (true, false, _) => "KFiles Editing",
+                (false, true, _) => "KFiles Dialog",
+                (false, false, true) => "KFiles TypeAhead",
+                (false, false, false) => "KFiles",
+            })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .on_mouse_down(
@@ -597,7 +705,14 @@ impl Render for FilesApp {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.edit_drag && this.edit.is_some() {
+                    let left = EDIT_FIELD.lock().ok().and_then(|g| *g).map(|(l, _)| l).unwrap_or(f32::from(ev.position.x));
+                    let x = f32::from(ev.position.x) - left + this.edit_scroll;
+                    let caret = caret_at_x(window, &this.edit_buf.text, x);
+                    this.edit_buf.set_caret(caret, true);
+                    cx.notify();
+                }
                 if this.sb_drag.is_some() {
                     this.sb_move(f32::from(ev.position.y), cx);
                 }
@@ -608,6 +723,7 @@ impl Render for FilesApp {
                 this.drag_col(f32::from(ev.position.x), cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                this.edit_drag = false;
                 this.sb_drag = None;
                 this.finish_props_resize();
                 this.finish_col_drag();
@@ -765,7 +881,7 @@ impl FilesApp {
 
     // ----- toolbar: nav buttons, breadcrumbs, search --------------------------------------------
 
-    pub fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_toolbar(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let pane = self.pane();
         let can_back = !pane.back.is_empty();
@@ -840,7 +956,7 @@ impl FilesApp {
                         .px_2()
                         .child(icon_named("edit-find", 18., t.dim).unwrap_or_else(|| div().text_color(rgb(t.dim)).child("⌕").into_any_element())),
                 )
-                .child(div().flex_1().px_2().child(textbuf_el(&self.edit_buf, &t)))
+                .child(div().flex_1().px_2().child(textbuf_el(&self.edit_buf, &t, window, self.edit_scroll, cx)))
                 .when(self.edit_buf.text.is_empty(), |d| {
                     d.child(div().absolute().left(px(32.)).text_color(rgb(t.dim)).child("Path, smb://, search, ?contents, or > command"))
                 });
@@ -1722,6 +1838,7 @@ impl FilesApp {
                 Some(Edit::Rename { path }) if *path == e.path => Some(this.edit_buf.clone()),
                 _ => None,
             },
+            edit_scroll: this.edit_scroll,
             drag: drag.clone(),
             searching: pane.search.is_some(),
             icon_px,
@@ -1737,7 +1854,7 @@ impl FilesApp {
             alpha: this.cfg.content_alpha(),
             size_text,
             display_name: fsops::display_name(&e.name, e.is_dir, this.cfg.show_extensions).into(),
-            date_text: e.modified.map(|t| fsops::format_when(t, this.cfg.relative_dates)).unwrap_or_else(|| e.date_text.to_string()).into(),
+            date_text: e.deleted.or(e.modified).map(|t| fsops::format_when(t, this.cfg.relative_dates)).unwrap_or_else(|| e.date_text.to_string()).into(),
             checkboxes: this.cfg.checkboxes,
             show_git: this.git.is_some(),
             git: this.git.as_ref().and_then(|g| g.status_for(&e.path)).map(Into::into),
@@ -1811,7 +1928,7 @@ impl FilesApp {
                         .relative()
                         .w(px(self.cfg.col_date as f32))
                         .flex_none()
-                        .child(cell("h-date", "Date Modified", SortKey::Modified, self, cx).w_full())
+                        .child(cell("h-date", if self.pane().in_trash() { "Date Deleted" } else { "Date Modified" }, SortKey::Modified, self, cx).w_full())
                         .child(col_handle("h-date-drag", 1, cx)),
                 )
             })
@@ -1821,7 +1938,7 @@ impl FilesApp {
                         .relative()
                         .w(px(self.cfg.col_kind as f32))
                         .flex_none()
-                        .child(cell("h-kind", "Type", SortKey::Kind, self, cx).w_full())
+                        .child(cell("h-kind", if self.pane().in_trash() { "Original Location" } else { "Type" }, SortKey::Kind, self, cx).w_full())
                         .child(col_handle("h-kind-drag", 2, cx)),
                 )
             })
@@ -1847,7 +1964,7 @@ impl FilesApp {
                                 let Some(ix) = ixs.first().copied() else { continue };
                                 let Some(e) = this.tabs[this.active].panes[pane_ix].entries.get(ix).cloned() else { continue };
                                 let c = Self::row_ctx(this, pane_ix, ix, &e, &drag);
-                                rows.push(details_row(ix, &e, &c, cx).into_any_element());
+                                rows.push(details_row(ix, &e, &c, _w, cx).into_any_element());
                             }
                             None => {}
                         }
@@ -1920,7 +2037,7 @@ impl FilesApp {
                                 for ix in ixs {
                                     let Some(e) = this.tabs[this.active].panes[pane_ix].entries.get(ix).cloned() else { continue };
                                     let c = Self::row_ctx(this, pane_ix, ix, &e, &drag);
-                                    line = line.child(grid_cell(ix, &e, &c, cx));
+                                    line = line.child(grid_cell(ix, &e, &c, _w, cx));
                                 }
                                 out.push(line.into_any_element());
                             }
@@ -1962,7 +2079,7 @@ impl FilesApp {
                                 for ix in ixs {
                                     let Some(e) = this.tabs[this.active].panes[pane_ix].entries.get(ix).cloned() else { continue };
                                     let c = Self::row_ctx(this, pane_ix, ix, &e, &drag);
-                                    line = line.child(card_cell(ix, &e, &c, cx));
+                                    line = line.child(card_cell(ix, &e, &c, _w, cx));
                                 }
                                 out.push(line.into_any_element());
                             }
@@ -2004,7 +2121,7 @@ impl FilesApp {
                                 for ix in ixs {
                                     let Some(e) = this.tabs[this.active].panes[pane_ix].entries.get(ix).cloned() else { continue };
                                     let c = Self::row_ctx(this, pane_ix, ix, &e, &drag);
-                                    line = line.child(list_cell(ix, &e, &c, cx));
+                                    line = line.child(list_cell(ix, &e, &c, _w, cx));
                                 }
                                 out.push(line.into_any_element());
                             }
@@ -2281,12 +2398,12 @@ impl FilesApp {
 // Rows and cells
 // ----------------------------------------------------------------------------------------------
 
-fn details_row(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn details_row(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let mut name = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden();
     if let Some(buf) = &c.rename {
         name = name.child(
-            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t)),
+            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx)),
         );
     } else {
         name = name.child(div().truncate().child(c.display_name.clone()));
@@ -2331,7 +2448,7 @@ fn details_row(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> 
         .child(name)
         .child(div().w(px(c.col_size)).flex_none().flex().justify_end().text_color(rgb(t.dim)).child(c.size_text.clone()))
         .when(c.show_date, |d| d.child(div().w(px(c.col_date)).flex_none().text_color(rgb(t.dim)).child(c.date_text.clone())))
-        .when(c.show_kind, |d| d.child(div().w(px(c.col_kind)).flex_none().truncate().text_color(rgb(t.dim)).child(e.kind.clone())))
+        .when(c.show_kind, |d| d.child(div().w(px(c.col_kind)).flex_none().truncate().text_color(rgb(t.dim)).child(if e.origin.is_empty() { e.kind.clone() } else { e.origin.clone() })))
         .when(c.show_git, |d| {
             d.child(div().w(px(56.)).flex_none().text_xs().text_color(rgb(t.accent)).child(c.git.clone().unwrap_or_default()))
         });
@@ -2372,10 +2489,10 @@ fn select_box(ix: usize, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div
         }))
 }
 
-fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let label = if let Some(buf) = &c.rename {
-        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t))
+        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx))
     } else {
         // Two fixed lines (no wrapping, so nothing can spill out); the extension always stays visible.
         let pad = c.density.tile_pad();
@@ -2443,10 +2560,10 @@ fn grid_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> St
     wire_entry(cell, ix, e, c, cx)
 }
 
-fn card_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn card_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let label = if let Some(buf) = &c.rename {
-        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t))
+        div().w_full().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx))
     } else {
         div().w_full().truncate().text_center().child(c.display_name.clone())
     };
@@ -2505,12 +2622,12 @@ fn card_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> St
     wire_entry(cell, ix, e, c, cx)
 }
 
-fn list_cell(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn list_cell(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let mut name = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden();
     if let Some(buf) = &c.rename {
         name = name.child(
-            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t)),
+            div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx)),
         );
     } else {
         name = name.child(div().truncate().child(c.display_name.clone()));
@@ -2800,7 +2917,7 @@ impl FilesApp {
                                         continue;
                                     };
                                     let c = Self::row_ctx(this, pane_ix, ix, &e, &drag);
-                                    rows.push(column_row(ix, &e, &c, cx));
+                                    rows.push(column_row(ix, &e, &c, _w, cx));
                                 }
                                 rows
                             }),
@@ -3102,7 +3219,7 @@ impl FilesApp {
         Some(deferred(list).with_priority(20).into_any_element())
     }
 
-    pub fn render_palette(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_palette(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let omnibar_cmds = matches!(self.edit, Some(Edit::Address)) && self.edit_buf.text.trim_start().starts_with('>');
         if !matches!(self.edit, Some(Edit::Palette)) && !omnibar_cmds {
             return None;
@@ -3162,7 +3279,7 @@ impl FilesApp {
                     .border_b_1()
                     .border_color(rgb(t.border))
                     .children(icon_named("system-run", 18., t.text))
-                    .child(div().flex_1().child(textbuf_el(&self.edit_buf, &t))),
+                    .child(div().flex_1().child(textbuf_el(&self.edit_buf, &t, window, self.edit_scroll, cx))),
             )
             .child(list);
         Some(
@@ -3196,10 +3313,10 @@ impl FilesApp {
     }
 }
 
-fn column_row(ix: usize, e: &Entry, c: &RowCtx, cx: &mut Context<FilesApp>) -> Stateful<Div> {
+fn column_row(ix: usize, e: &Entry, c: &RowCtx, window: &Window, cx: &mut Context<FilesApp>) -> Stateful<Div> {
     let t = c.t;
     let name = if let Some(buf) = &c.rename {
-        div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t))
+        div().flex_1().px_1().rounded_sm().bg(rgb(t.surface)).border_1().border_color(rgb(t.accent)).child(textbuf_el(buf, &t, window, c.edit_scroll, cx))
     } else {
         let mut n = div().flex().flex_row().items_center().gap_2().flex_1().overflow_hidden().child(div().truncate().child(c.display_name.clone()));
         if c.searching && !e.subtitle.is_empty() {

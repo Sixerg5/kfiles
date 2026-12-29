@@ -83,6 +83,64 @@ impl TextBuf {
         self.anchor = self.caret;
     }
 
+    pub fn set_caret(&mut self, caret: usize, extend: bool) {
+        self.caret = caret.min(self.len());
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        let (s, e) = self.range();
+        self.text[self.byte(s)..self.byte(e)].to_string()
+    }
+
+    fn word_boundary_left(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.caret;
+        while i > 0 && chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        while i > 0 && !chars[i - 1].is_whitespace() {
+            i -= 1;
+        }
+        i
+    }
+
+    fn word_boundary_right(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut i = self.caret;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        i
+    }
+
+    pub fn word_left(&mut self, extend: bool) {
+        if !extend && self.has_selection() {
+            self.caret = self.range().0;
+        } else {
+            self.caret = self.word_boundary_left();
+        }
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
+    pub fn word_right(&mut self, extend: bool) {
+        if !extend && self.has_selection() {
+            self.caret = self.range().1;
+        } else {
+            self.caret = self.word_boundary_right();
+        }
+        if !extend {
+            self.anchor = self.caret;
+        }
+    }
+
     pub fn left(&mut self, extend: bool) {
         if !extend && self.has_selection() {
             self.caret = self.range().0;

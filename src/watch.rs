@@ -3,16 +3,22 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+fn dir_id(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_dir().then_some((meta.dev(), meta.ino()))
+}
 
 use notify::{EventKind, RecursiveMode, Watcher};
 
 pub struct FsWatch {
     watcher: notify::RecommendedWatcher,
-    /// Path -> recursive. Search uses a recursive watch so nested edits refresh results.
-    watched: HashMap<PathBuf, bool>,
+    /// Path -> (recursive, device, inode). Search uses a recursive watch so nested edits refresh results.
+    watched: HashMap<PathBuf, (bool, u64, u64)>,
     dirty: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
@@ -53,19 +59,25 @@ impl FsWatch {
         }
         for (p, recursive) in want {
             let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            let Some((dev, ino)) = dir_id(&p) else {
+                if self.watched.remove(&p).is_some() {
+                    let _ = self.watcher.unwatch(&p);
+                }
+                continue;
+            };
             match self.watched.get(&p).copied() {
-                Some(was) if was == recursive => {}
+                Some((was, was_dev, was_ino)) if was == recursive && was_dev == dev && was_ino == ino => {}
                 Some(_) => {
                     let _ = self.watcher.unwatch(&p);
                     if self.watcher.watch(&p, mode).is_ok() {
-                        self.watched.insert(p, recursive);
+                        self.watched.insert(p, (recursive, dev, ino));
                     } else {
                         self.watched.remove(&p);
                     }
                 }
                 None => {
                     if self.watcher.watch(&p, mode).is_ok() {
-                        self.watched.insert(p, recursive);
+                        self.watched.insert(p, (recursive, dev, ino));
                     }
                 }
             }
@@ -130,6 +142,31 @@ mod tests {
             seen.contains(&nested) || seen.contains(&nested.join("hit.txt")),
             "nested edits must mark a recursive watch dirty: {seen:?}"
         );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recreated_folder_is_watched_again() {
+        let d = std::env::temp_dir().join(format!("kfiles-watch-recreate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let mut w = FsWatch::new().expect("inotify available");
+        w.set_paths([d.clone()].into_iter().collect());
+        fs::remove_dir_all(&d).unwrap();
+        fs::create_dir_all(&d).unwrap();
+        w.set_paths([d.clone()].into_iter().collect());
+        std::thread::sleep(Duration::from_millis(100));
+        w.take_dirty();
+        fs::write(d.join("again.txt"), "x").unwrap();
+        let mut seen = HashSet::new();
+        for _ in 0..40 {
+            seen.extend(w.take_dirty());
+            if seen.contains(&d) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(seen.contains(&d), "a recreated folder must be watched again: {seen:?}");
         let _ = fs::remove_dir_all(&d);
     }
 }

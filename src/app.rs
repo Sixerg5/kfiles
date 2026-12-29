@@ -54,6 +54,11 @@ pub struct FilesApp {
     pub sb_drag: Option<(usize, f32, f32)>,
     pub ta_buf: String,
     pub ta_time: Option<Instant>,
+    /// Horizontal scroll of the active text field, in pixels.
+    pub edit_scroll: f32,
+    /// Painted bounds of the active text field: left, width.
+    pub edit_field: Option<(f32, f32)>,
+    pub edit_drag: bool,
     pub expanded: HashSet<PathBuf>,
     pub folder_children: HashMap<PathBuf, Vec<(SharedString, PathBuf)>>,
     pub last_revealed: Option<PathBuf>,
@@ -203,6 +208,9 @@ impl FilesApp {
             sb_drag: None,
             ta_buf: String::new(),
             ta_time: None,
+            edit_scroll: 0.0,
+            edit_field: None,
+            edit_drag: false,
             expanded: HashSet::new(),
             folder_children: HashMap::new(),
             last_revealed: None,
@@ -389,6 +397,7 @@ impl FilesApp {
             self.git_for = None;
             self.refresh_git(cx);
         }
+        self.sync_watch();
         self.drain_desktop_requests(cx);
         self.request_thumbs(cx);
     }
@@ -1204,13 +1213,22 @@ impl FilesApp {
             [] => {}
             [one] => self.open_entry(*one, cx),
             many => {
+                let mut folders = Vec::new();
+                let mut files = Vec::new();
                 for ix in many.iter().copied() {
                     if let Some(e) = self.pane().entries.get(ix) {
-                        if !e.is_dir {
-                            let p = e.path.clone();
-                            cx.open_with_system(&p);
+                        if e.is_dir {
+                            folders.push(e.path.clone());
+                        } else {
+                            files.push(e.path.clone());
                         }
                     }
+                }
+                for p in files {
+                    cx.open_with_system(&p);
+                }
+                for path in folders {
+                    self.new_tab_at(path, cx);
                 }
             }
         }
@@ -1521,8 +1539,7 @@ impl FilesApp {
         if dest.is_file() && !fsops::is_archive(&dest) {
             return;
         }
-        let from_system = fsops::get_file_clipboard();
-        let Some((items, cut)) = from_system.or_else(|| self.clipboard.clone()) else {
+        let Some((items, cut)) = self.paste_clipboard() else {
             self.say("Nothing to paste");
             cx.notify();
             return;
@@ -1761,6 +1778,37 @@ impl FilesApp {
         self.cfg.save();
     }
 
+    pub fn transfer_running(&self) -> bool {
+        self.ops.iter().any(|o| matches!(o.state, OpState::Running) && o.progress.is_some())
+    }
+
+    pub fn cancel_transfers(&mut self) {
+        for op in &self.ops {
+            if matches!(op.state, OpState::Running) {
+                if let Some(progress) = &op.progress {
+                    progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Ctrl+Q and the window close button both come here. A running copy or move
+    /// asks first, because quitting mid-transfer can leave a partial folder.
+    pub fn request_quit(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.transfer_running() && !self.allow_close {
+            self.dialog = Some(Dialog::ConfirmQuitTransfer);
+            cx.notify();
+            return;
+        }
+        if !self.allow_close && self.cfg.confirm_close_tabs && self.tabs.len() > 1 {
+            self.dialog = Some(Dialog::ConfirmClose);
+            cx.notify();
+            return;
+        }
+        self.flush_save();
+        window.remove_window();
+    }
+
     pub fn reset_settings_page(&mut self, cx: &mut Context<Self>) {
         let defaults = Config::defaults();
         match self.settings_page {
@@ -1881,14 +1929,24 @@ impl FilesApp {
         if self.pane().in_trash() || fsops::is_home_page(&self.pane().path) {
             return;
         }
-        let from_system = fsops::get_file_clipboard();
-        let Some((items, cut)) = from_system.or_else(|| self.clipboard.clone()) else {
+        let Some((items, cut)) = self.paste_clipboard() else {
             self.say("Nothing to paste");
             cx.notify();
             return;
         };
         let dest = self.pane().path.clone();
         self.transfer_to(items, dest, cut, cx);
+    }
+
+    /// System clipboard wins for the file list. On X11 a cut is published only as
+    /// text/uri-list, which reads back as a copy, so keep the local cut flag when
+    /// the paths are the ones this window just cut.
+    fn paste_clipboard(&self) -> Option<(Vec<PathBuf>, bool)> {
+        match (fsops::get_file_clipboard(), self.clipboard.clone()) {
+            (Some((paths, cut)), Some((local, local_cut))) if paths == local => Some((paths, cut || local_cut)),
+            (Some(system), _) => Some(system),
+            (None, local) => local,
+        }
     }
 
     /// Entry point for paste / drop / copy-to-other-pane. Asks what to do if names clash.
@@ -1937,10 +1995,11 @@ impl FilesApp {
                 let created: Vec<PathBuf> = t.pairs.iter().map(|(_, d)| d.clone()).collect();
                 if !t.pairs.is_empty() {
                     this.push_undo(if cut {
+                        let moved = if t.moved.is_empty() { t.pairs.clone() } else { t.moved.clone() };
                         if t.displaced.is_empty() {
-                            Undo::Moved(t.pairs.clone())
+                            Undo::Moved(moved)
                         } else {
-                            Undo::MovedOver { pairs: t.pairs.clone(), displaced: t.displaced.clone() }
+                            Undo::MovedOver { pairs: moved, displaced: t.displaced.clone() }
                         }
                     } else if t.displaced.is_empty() {
                         Undo::Copied(t.created.clone())
@@ -2067,12 +2126,8 @@ impl FilesApp {
         self.dialog = None;
         self.run_task(
             "Deleting…",
-            move || {
-                for p in &paths {
-                    if let Err(e) = fsops::remove_all(p) {
-                        return Err(e.to_string());
-                    }
-                }
+            move || -> Result<usize, String> {
+                fsops::delete_permanently(&paths)?;
                 Ok(paths.len())
             },
             |this, res, cx| {
@@ -2089,10 +2144,10 @@ impl FilesApp {
     }
 
     pub fn restore_selected(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<String> = self.pane().selected_entries().iter().map(|e| e.name.to_string()).collect();
+        let paths = self.pane().selected_paths();
         self.run_task(
             "Restoring…",
-            move || fsops::restore_trash_names(&names),
+            move || fsops::restore_trash_paths(&paths),
             |this, res, cx| {
                 this.say(match res {
                     Ok(()) => "Restored".to_string(),
@@ -2298,12 +2353,15 @@ impl FilesApp {
 
     pub fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.take() else { return };
-        let text = self.edit_buf.text.trim().to_string();
+        let raw = self.edit_buf.text.clone();
+        let text = raw.trim().to_string();
         match edit {
             Edit::Rename { path, .. } => {
                 let Some(parent) = path.parent().map(|p| p.to_path_buf()) else { return };
                 let old = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                if text.is_empty() || text == old {
+                // Clicking away must not rename "report " to "report". Only trim when the
+                // user actually changed the name.
+                if raw == old || text.is_empty() || text == old {
                     cx.notify();
                     return;
                 }
@@ -2471,11 +2529,34 @@ impl FilesApp {
             .collect();
     }
 
+    pub fn type_ahead_active(&self) -> bool {
+        !self.ta_buf.is_empty() && self.ta_time.is_some_and(|t| t.elapsed() <= Duration::from_millis(1000))
+    }
+
     pub fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let Some(edit) = self.edit.clone() else {
-            // Dolphin-style keyboard search: typing jumps to the first matching name.
             let ks = &ev.keystroke;
-            if self.menu.is_none() && self.dialog.is_none() && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+            if self.dialog.is_some() {
+                match ks.key.as_str() {
+                    "enter" => self.confirm_dialog(cx),
+                    "escape" => {
+                        self.dialog = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            // Dolphin-style keyboard search: typing jumps to the first matching name.
+            if self.menu.is_none() && !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
+                if self.type_ahead_active() && ks.key == "backspace" {
+                    self.type_ahead_backspace(cx);
+                    return;
+                }
+                if self.type_ahead_active() && (ks.key == "space" || ks.key_char.as_deref() == Some(" ")) {
+                    self.type_ahead(" ", cx);
+                    return;
+                }
                 if let Some(ch) = crate::extras::typed_printable(&ks.key, ks.key_char.as_deref(), ks.modifiers.shift) {
                     self.type_ahead(&ch, cx);
                 }
@@ -2520,11 +2601,36 @@ impl FilesApp {
             }
             "backspace" => self.edit_buf.backspace(),
             "delete" => self.edit_buf.delete(),
+            "left" if m.control => self.edit_buf.word_left(m.shift),
+            "right" if m.control => self.edit_buf.word_right(m.shift),
             "left" => self.edit_buf.left(m.shift),
             "right" => self.edit_buf.right(m.shift),
             "home" => self.edit_buf.home(m.shift),
             "end" => self.edit_buf.end(m.shift),
             "a" if m.control => self.edit_buf.select_all(),
+            "c" if m.control => {
+                let text = if self.edit_buf.has_selection() {
+                    self.edit_buf.selected_text()
+                } else {
+                    self.edit_buf.text.clone()
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+            "x" if m.control => {
+                let text = if self.edit_buf.has_selection() {
+                    self.edit_buf.selected_text()
+                } else {
+                    self.edit_buf.text.clone()
+                };
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                if self.edit_buf.has_selection() {
+                    self.edit_buf.insert("");
+                } else {
+                    self.edit_buf.text.clear();
+                    self.edit_buf.caret = 0;
+                    self.edit_buf.anchor = 0;
+                }
+            }
             "v" if m.control => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     self.edit_buf.insert(text.lines().next().unwrap_or(""));
@@ -2564,6 +2670,32 @@ impl FilesApp {
             }
         }
         cx.notify();
+    }
+
+    pub fn confirm_dialog(&mut self, cx: &mut Context<Self>) {
+        match self.dialog.as_ref() {
+            Some(Dialog::ConfirmDelete(paths)) => {
+                let paths = paths.clone();
+                self.delete_permanent(paths, cx);
+            }
+            Some(Dialog::ConfirmTrash(paths)) => {
+                let paths = paths.clone();
+                self.trash_paths(paths, cx);
+            }
+            Some(Dialog::Conflict { items, dest, cut, .. }) => {
+                let (items, dest, cut) = (items.clone(), dest.clone(), *cut);
+                self.start_transfer(items, dest, cut, Conflict::KeepBoth, cx);
+            }
+            Some(Dialog::BulkRename { .. }) => self.apply_bulk_rename(cx),
+            Some(Dialog::SelectPattern { .. }) => self.apply_select_pattern(cx),
+            Some(Dialog::PickFolder { .. }) => self.pick_folder_confirm(cx),
+            Some(Dialog::ConfirmClose) | Some(Dialog::ConfirmQuitTransfer) => {}
+            Some(_) => {
+                self.dialog = None;
+                cx.notify();
+            }
+            None => {}
+        }
     }
 
     pub fn on_escape(&mut self, cx: &mut Context<Self>) {
@@ -2838,14 +2970,20 @@ impl FilesApp {
             "Adding to archive…",
             move || {
                 let result = fsops::add_to_archive(&archive, &inner, &items);
+                let mut trashed = Vec::new();
                 if result.is_ok() && cut {
                     for item in &items {
-                        let _ = if item.is_dir() { fs::remove_dir_all(item) } else { fs::remove_file(item) };
+                        if trash::delete(item).is_ok() {
+                            trashed.push(item.clone());
+                        }
                     }
                 }
-                result
+                (result, trashed)
             },
-            move |this, result, cx| {
+            move |this, (result, trashed), cx| {
+                if !trashed.is_empty() {
+                    this.push_undo(Undo::Trashed(trashed));
+                }
                 match result {
                     Ok(()) => this.say(format!(
                         "Added to {}",
