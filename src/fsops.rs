@@ -4242,6 +4242,11 @@ pub fn add_to_archive(archive: &Path, inner: &Path, items: &[PathBuf]) -> Result
     result
 }
 
+/// Drop or paste into an archive. Copies the files and leaves the originals in place.
+pub fn drop_into_archive(archive: &Path, inner: &Path, items: &[PathBuf]) -> Result<(), String> {
+    add_to_archive(archive, inner, items)
+}
+
 fn copy_into_stage(src: &Path, dest: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
@@ -6391,6 +6396,28 @@ Bit depth                                : 32 bits
             let names = list_archive(&zip, Path::new(""), true).unwrap().into_iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
             assert!(names.iter().any(|n| n == "c.txt"), "{names:?}");
         }
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dropping_files_onto_an_archive_keeps_the_originals() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmpdir("archive-drop");
+        unsafe { std::env::set_var("XDG_DATA_HOME", d.join("data")) };
+        fs::write(d.join("keep.txt"), "keep").unwrap();
+        fs::write(d.join("inside.txt"), "inside").unwrap();
+        let zip = d.join("box.zip");
+        let status = Command::new("zip").args(["-q"]).arg(&zip).arg("inside.txt").current_dir(&d).status();
+        if status.map(|s| !s.success()).unwrap_or(true) {
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        drop_into_archive(&zip, Path::new(""), &[d.join("keep.txt")]).unwrap();
+        assert_eq!(fs::read_to_string(d.join("keep.txt")).unwrap(), "keep");
+        assert!(!trash_files_dir().join("keep.txt").exists(), "drop moved the original to Trash");
+        let names = list_archive(&zip, Path::new(""), true).unwrap().into_iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+        assert!(names.iter().any(|n| n == "keep.txt"), "{names:?}");
         let _ = fs::remove_dir_all(&d);
     }
 

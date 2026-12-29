@@ -1952,7 +1952,7 @@ impl FilesApp {
     /// Entry point for paste / drop / copy-to-other-pane. Asks what to do if names clash.
     pub fn transfer_to(&mut self, items: Vec<PathBuf>, dest: PathBuf, cut: bool, cx: &mut Context<Self>) {
         if let Some((archive, inner)) = archive_drop_target(&dest, self.pane()) {
-            self.add_into_archive(items, archive, inner, cut, cx);
+            self.add_into_archive(items, archive, inner, cx);
             return;
         }
         if items.iter().any(|p| !fsops::path_present(p) && fsops::split_archive_member(p).is_some()) {
@@ -2959,7 +2959,7 @@ impl FilesApp {
         self.changed(cx);
     }
 
-    fn add_into_archive(&mut self, items: Vec<PathBuf>, archive: PathBuf, inner: PathBuf, cut: bool, cx: &mut Context<Self>) {
+    fn add_into_archive(&mut self, items: Vec<PathBuf>, archive: PathBuf, inner: PathBuf, cx: &mut Context<Self>) {
         if items.iter().any(|p| p == &archive || fsops::split_archive_member(p).is_some()) {
             self.say("Extract files from an archive before adding them to another archive.");
             cx.notify();
@@ -2968,22 +2968,8 @@ impl FilesApp {
         let archive2 = archive.clone();
         self.run_task(
             "Adding to archive…",
-            move || {
-                let result = fsops::add_to_archive(&archive, &inner, &items);
-                let mut trashed = Vec::new();
-                if result.is_ok() && cut {
-                    for item in &items {
-                        if trash::delete(item).is_ok() {
-                            trashed.push(item.clone());
-                        }
-                    }
-                }
-                (result, trashed)
-            },
-            move |this, (result, trashed), cx| {
-                if !trashed.is_empty() {
-                    this.push_undo(Undo::Trashed(trashed));
-                }
+            move || fsops::drop_into_archive(&archive, &inner, &items),
+            move |this, result, cx| {
                 match result {
                     Ok(()) => this.say(format!(
                         "Added to {}",
