@@ -2907,22 +2907,33 @@ pub fn expand_rename(pattern: &str, path: &Path, n: usize) -> String {
 
 pub fn bulk_rename(paths: &[PathBuf], pattern: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut planned = Vec::new();
-    let mut used = std::collections::HashSet::new();
-    let sources: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
     for (i, path) in paths.iter().enumerate() {
         let parent = path.parent().ok_or("can't rename this item")?;
         let new_name = expand_rename(pattern, path, i + 1);
         if new_name.is_empty() || new_name.contains('/') {
             return Err(format!("\"{new_name}\" isn't a valid name"));
         }
-        let dest = parent.join(&new_name);
-        // A name already used by another selected item is fine: the rename is staged
-        // through temporary names, so two files can swap.
-        let taken_by_other = path_present(&dest) && !sources.contains(&dest);
-        if dest != *path && (taken_by_other || !used.insert(dest.clone())) {
-            return Err(format!("\"{new_name}\" already exists"));
+        planned.push((path.clone(), parent.join(&new_name)));
+    }
+    // A selected file that keeps its name still occupies that name. Treating every
+    // selected path as free let `{stem}.txt` rename notes.md onto notes.txt.
+    let staying: std::collections::HashSet<PathBuf> =
+        planned.iter().filter(|(from, to)| from == to).map(|(from, _)| from.clone()).collect();
+    let sources: std::collections::HashSet<PathBuf> = paths.iter().cloned().collect();
+    let mut used = std::collections::HashSet::new();
+    for (path, dest) in &planned {
+        if !used.insert(dest.clone()) {
+            let name = dest.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            return Err(format!("\"{name}\" already exists"));
         }
-        planned.push((path.clone(), dest));
+        if dest == path {
+            continue;
+        }
+        let occupied = path_present(dest) && (!sources.contains(dest) || staying.contains(dest));
+        if occupied {
+            let name = dest.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            return Err(format!("\"{name}\" already exists"));
+        }
     }
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
     for (i, (from, to)) in planned.iter().enumerate() {
@@ -5925,6 +5936,20 @@ mod tests {
         fs::write(&src, "s").unwrap();
         let err = bulk_rename(&[src], "gone.txt").unwrap_err();
         assert!(err.contains("already exists"), "{err}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn bulk_rename_does_not_overwrite_a_selected_file_that_keeps_its_name() {
+        let d = tmpdir("rename-clash");
+        let md = d.join("notes.md");
+        let txt = d.join("notes.txt");
+        fs::write(&md, "markdown").unwrap();
+        fs::write(&txt, "plain").unwrap();
+        let err = bulk_rename(&[md.clone(), txt.clone()], "{stem}.txt").unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(&md).unwrap(), "markdown");
+        assert_eq!(fs::read_to_string(&txt).unwrap(), "plain");
         let _ = fs::remove_dir_all(&d);
     }
 
