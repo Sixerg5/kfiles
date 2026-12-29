@@ -3534,40 +3534,121 @@ fn unquote_git_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Git commands that only read a folder. `-c` overrides beat repo config, and
+/// hooks, pagers, and fsmonitor are disabled so opening a copied project cannot
+/// run a program named by that project.
+fn git_readonly() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.editor=true",
+        "-c",
+        "sequence.editor=true",
+        "-c",
+        "diff.external=",
+    ]);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+fn git_key_can_execute(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let value = value.trim();
+    if key == "core.fsmonitor" {
+        return !(value.is_empty() || value.eq_ignore_ascii_case("false") || value == "0");
+    }
+    if matches!(
+        key.as_str(),
+        "core.hookspath"
+            | "core.sshcommand"
+            | "core.gitproxy"
+            | "core.alternaterefscommand"
+            | "core.askpass"
+            | "core.editor"
+            | "sequence.editor"
+            | "diff.external"
+            | "gpg.program"
+            | "uploadpack.packobjectshook"
+            | "interactive.difffilter"
+    ) {
+        return !value.is_empty();
+    }
+    if key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".smudge") || key.ends_with(".process")) {
+        return !value.is_empty();
+    }
+    if key.starts_with("diff.") && (key.ends_with(".command") || key.ends_with(".textconv")) {
+        return !value.is_empty();
+    }
+    if key.starts_with("merge.") && key.ends_with(".driver") {
+        return !value.is_empty();
+    }
+    if key.starts_with("trailer.") && key.ends_with(".command") {
+        return !value.is_empty();
+    }
+    if key == "credential.helper" && value.starts_with('!') {
+        return true;
+    }
+    if key.starts_with("submodule.") && key.ends_with(".update") && value.starts_with('!') {
+        return true;
+    }
+    false
+}
+
+/// Repo-local config can name programs that `git status` will run, including clean
+/// filters. A normal clone does not copy that config; an unzipped folder can.
+fn git_repo_runs_commands(dir: &str) -> bool {
+    let out = git_readonly()
+        .args(["-C", dir, "config", "--local", "--includes", "--null", "--list"])
+        .output();
+    let Ok(out) = out else { return true };
+    if !out.status.success() {
+        return false;
+    }
+    for entry in out.stdout.split(|b| *b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(entry);
+        let (key, value) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
+        if git_key_can_execute(key, value) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn git_snapshot(dir: &Path) -> Option<GitInfo> {
     which("git")?;
     let dir = dir.to_str()?;
-    let root = Command::new("git")
-        .args(["-C", dir, "rev-parse", "--show-toplevel"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
+    let root = git_readonly().args(["-C", dir, "rev-parse", "--show-toplevel"]).output().ok()?;
     if !root.status.success() {
         return None;
     }
     let toplevel = PathBuf::from(String::from_utf8_lossy(&root.stdout).trim());
     let top = toplevel.to_str()?;
-    let branch_out = Command::new("git")
-        .args(["-C", top, "rev-parse", "--abbrev-ref", "HEAD"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .output()
-        .ok()?;
+    if git_repo_runs_commands(top) {
+        return None;
+    }
+    let branch_out = git_readonly().args(["-C", top, "rev-parse", "--abbrev-ref", "HEAD"]).output().ok()?;
     let mut branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
     if branch.is_empty() || branch == "HEAD" {
-        let short = Command::new("git")
-            .args(["-C", top, "rev-parse", "--short", "HEAD"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .output()
-            .ok();
+        let short = git_readonly().args(["-C", top, "rev-parse", "--short", "HEAD"]).output().ok();
         branch = short
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "HEAD".into());
     }
-    let status = Command::new("git")
+    let status = git_readonly()
         .args(["-C", top, "--no-optional-locks", "status", "--porcelain", "-uall"])
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()?;
     if !status.status.success() {
@@ -6397,6 +6478,48 @@ Bit depth                                : 32 bits
             assert!(names.iter().any(|n| n == "c.txt"), "{names:?}");
         }
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_status_does_not_run_repo_defined_programs() {
+        if which("git").is_none() {
+            return;
+        }
+        let d = tmpdir("git-exec");
+        let run = |args: &[&str]| {
+            Command::new("git")
+                .args(["-c", "user.name=kfiles", "-c", "user.email=kfiles@test", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&d)
+                .output()
+                .unwrap()
+        };
+        assert!(run(&["init"]).status.success());
+        fs::write(d.join("readme.txt"), "hi").unwrap();
+        assert!(run(&["add", "readme.txt"]).status.success());
+        assert!(run(&["commit", "-m", "init"]).status.success());
+        let clean = git_snapshot(&d).expect("a normal repo should still report status");
+        assert_eq!(clean.dirty, 0);
+
+        let marker = d.join("hook-ran");
+        let hook = d.join("hook.sh");
+        fs::write(&hook, format!("#!/bin/sh\necho ran > '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run(&["config", "core.fsmonitor", hook.to_str().unwrap()]).status.success());
+        fs::write(d.join("readme.txt"), "changed").unwrap();
+        let _ = git_snapshot(&d);
+        assert!(!marker.exists(), "git status must not run core.fsmonitor");
+
+        let filter_marker = d.join("filter-ran");
+        let filter = d.join("filter.sh");
+        fs::write(&filter, format!("#!/bin/sh\ncat\necho ran > '{}'\n", filter_marker.display())).unwrap();
+        fs::set_permissions(&filter, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run(&["config", "--unset", "core.fsmonitor"]).status.success());
+        assert!(run(&["config", "filter.evil.clean", filter.to_str().unwrap()]).status.success());
+        fs::write(d.join(".gitattributes"), "* filter=evil\n").unwrap();
+        let _ = git_snapshot(&d);
+        assert!(!filter_marker.exists(), "git status must not run a repo clean filter");
         let _ = fs::remove_dir_all(&d);
     }
 
