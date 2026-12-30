@@ -106,6 +106,10 @@ pub struct FilesApp {
     /// A listing reload happened while a pane was showing search results.
     search_reload: bool,
     pub shortcut_edit: Option<String>,
+    pub settings_status_open: bool,
+    pub settings_transparency_open: bool,
+    /// Settings stay open while this asks before a full reset.
+    pub confirm_reset: Option<ResetAsk>,
     pub archive_opens: Vec<(PathBuf, PathBuf, PathBuf, std::time::SystemTime)>,
     /// Focused dialog button. `usize::MAX` means the default (usually the last) button.
     pub dialog_btn: usize,
@@ -262,6 +266,9 @@ impl FilesApp {
             tab_tear: None,
             search_reload: false,
             shortcut_edit: None,
+            settings_status_open: true,
+            settings_transparency_open: true,
+            confirm_reset: None,
             archive_opens: Vec::new(),
             dialog_btn: usize::MAX,
             dialog_btn_count: Cell::new(0),
@@ -310,23 +317,36 @@ impl FilesApp {
     fn apply_shot_hook(&mut self, cx: &mut Context<Self>) {
         let Ok(shot) = std::env::var("KFILES_SHOT") else { return };
         match shot.as_str() {
-            "settings" | "settings-layout" | "settings-behaviour" | "settings-shortcuts" | "settings-search" | "settings-context" => {
+            "settings" | "settings-layout" | "settings-behaviour" | "settings-appearance" | "settings-appearance-off" | "settings-shortcuts" | "settings-search" | "settings-context" | "settings-reset" => {
                 self.set_dialog(Dialog::Settings);
                 self.settings_page = match shot.as_str() {
                     "settings-layout" => 1,
                     "settings-behaviour" => 2,
+                    "settings-appearance" | "settings-appearance-off" => 3,
                     "settings-context" => 4,
                     "settings-shortcuts" => 6,
                     _ => 0,
                 };
-                if shot == "settings-search" {
-                    self.settings_query = "session".into();
+                if shot == "settings-reset" {
+                    self.confirm_reset = Some(ResetAsk::Settings);
                 }
-                if shot == "settings-behaviour" {
-                    self.settings_scroll.set_offset(gpui::Point::new(gpui::px(0.), gpui::px(-260.)));
+                if shot == "settings-appearance" {
+                    self.cfg.transparency = true;
+                    self.settings_transparency_open = true;
+                }
+                if let Ok(off) = std::env::var("KFILES_SETTINGS_SCROLL") {
+                    if let Ok(y) = off.parse::<f32>() {
+                        self.settings_scroll.set_offset(gpui::Point::new(gpui::px(0.), gpui::px(-y)));
+                    }
+                }
+                if shot == "settings-search" {
+                    self.settings_query = std::env::var("KFILES_SETTINGS_QUERY").unwrap_or_else(|_| "session".into());
                 }
             }
-            "menu-folder" | "menu-file" | "menu-bg" | "menu-actions" => {
+            "menu-folder" | "menu-file" | "menu-bg" | "menu-actions" | "menu-advanced" | "menu-copyto" => {
+                if shot == "menu-advanced" {
+                    self.cfg.apply_power_menu();
+                }
                 if shot != "menu-bg" {
                     let want_dir = shot == "menu-folder" || shot == "menu-actions";
                     if let Some(entry) = self.pane().entries.iter().find(|e| e.is_dir == want_dir).cloned() {
@@ -339,8 +359,16 @@ impl FilesApp {
                 if std::env::var_os("KFILES_SHOT_SCROLL").is_some() {
                     self.menu_scroll.set_offset(gpui::Point::new(gpui::px(0.), gpui::px(-400.)));
                 }
-                if shot == "menu-folder" || shot == "menu-actions" {
-                    let want = if shot == "menu-actions" { "Actions" } else { "Open in…" };
+                if shot == "menu-folder" || shot == "menu-actions" || shot == "menu-advanced" || shot == "menu-copyto" {
+                    let want = if shot == "menu-actions" {
+                        "Actions"
+                    } else if shot == "menu-advanced" {
+                        "Advanced"
+                    } else if shot == "menu-copyto" {
+                        "Copy to…"
+                    } else {
+                        "Open in…"
+                    };
                     if let Some(menu) = self.menu.as_mut() {
                         if let Some(ix) = menu.items.iter().position(|item| item.label.as_ref() == want) {
                             menu.open_sub = Some(ix);
@@ -1561,6 +1589,8 @@ impl FilesApp {
             folders: fsops::list_subfolders(&dest),
             dest,
             items,
+            cut: false,
+            extract: true,
         });
         cx.notify();
     }
@@ -1584,11 +1614,17 @@ impl FilesApp {
     }
 
     pub fn pick_folder_confirm(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::PickFolder { dest, items, .. }) = self.dialog.as_ref() else { return };
+        let Some(Dialog::PickFolder { dest, items, cut, extract, .. }) = self.dialog.as_ref() else { return };
         let dest = dest.clone();
         let items = items.clone();
+        let cut = *cut;
+        let extract = *extract;
         self.dialog = None;
         if items.is_empty() {
+            return;
+        }
+        if !extract {
+            self.transfer_to(items, dest, cut, cx);
             return;
         }
         self.run_task(
@@ -1944,6 +1980,7 @@ impl FilesApp {
                 self.cfg.confirm_close_tabs = defaults.confirm_close_tabs;
                 self.cfg.remember_window = defaults.remember_window;
                 self.cfg.confirm_replace = defaults.confirm_replace;
+                self.cfg.verify_copy = defaults.verify_copy;
             }
             3 => {
                 self.cfg.theme = defaults.theme;
@@ -1974,6 +2011,7 @@ impl FilesApp {
                 self.cfg.menu_mount = defaults.menu_mount;
                 self.cfg.menu_exec = defaults.menu_exec;
                 self.cfg.menu_copy_uri = defaults.menu_copy_uri;
+                self.cfg.menu_email = defaults.menu_email;
             }
             5 => {
                 self.cfg.show_network = defaults.show_network;
@@ -1988,6 +2026,34 @@ impl FilesApp {
         self.after_cfg_change(cx);
     }
 
+    pub fn ask_reset_all_settings(&mut self, cx: &mut Context<Self>) {
+        self.confirm_reset = Some(ResetAsk::Settings);
+        cx.notify();
+    }
+
+    pub fn ask_reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.confirm_reset = Some(ResetAsk::Shortcuts);
+        cx.notify();
+    }
+
+    pub fn cancel_reset(&mut self, cx: &mut Context<Self>) {
+        self.confirm_reset = None;
+        cx.notify();
+    }
+
+    pub fn confirm_reset_now(&mut self, cx: &mut Context<Self>) {
+        match self.confirm_reset.take() {
+            Some(ResetAsk::Shortcuts) => {
+                self.cfg.shortcuts.clear();
+                self.shortcut_edit = None;
+                self.cfg.save();
+                crate::bind_app_keys(cx, &self.cfg);
+                cx.notify();
+            }
+            Some(ResetAsk::Settings) | None => self.reset_all_settings(cx),
+        }
+    }
+
     pub fn reset_all_settings(&mut self, cx: &mut Context<Self>) {
         let pins = self.cfg.pins.clone();
         let last = self.cfg.last_path.clone();
@@ -1996,7 +2062,52 @@ impl FilesApp {
         self.cfg.pins = pins;
         self.cfg.last_path = last;
         self.cfg.network_places = places;
+        self.confirm_reset = None;
         self.after_cfg_change(cx);
+    }
+
+    pub fn apply_menu_preset(&mut self, power: bool, cx: &mut Context<Self>) {
+        if power {
+            self.cfg.apply_power_menu();
+        } else {
+            self.cfg.apply_simple_menu();
+        }
+        self.after_cfg_change(cx);
+    }
+
+    pub fn export_settings(&mut self, cx: &mut Context<Self>) {
+        let text = self.cfg.encode();
+        match pick_save_path("kfiles-settings.conf") {
+            Some(path) => match fs::write(&path, text) {
+                Ok(()) => self.say(format!("Exported settings to {}", path.display())),
+                Err(e) => self.say(format!("Couldn't export settings: {e}")),
+            },
+            None => self.say("Export cancelled"),
+        }
+        cx.notify();
+    }
+
+    pub fn import_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = pick_open_path() else {
+            self.say("Import cancelled");
+            cx.notify();
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let win = (self.cfg.win_x, self.cfg.win_y, self.cfg.win_w, self.cfg.win_h);
+                self.cfg = Config::parse(&raw);
+                self.cfg.win_x = win.0;
+                self.cfg.win_y = win.1;
+                self.cfg.win_w = win.2;
+                self.cfg.win_h = win.3;
+                crate::bind_app_keys(cx, &self.cfg);
+                self.after_cfg_change(cx);
+                self.say(format!("Imported settings from {}", path.display()));
+            }
+            Err(e) => self.say(format!("Couldn't import settings: {e}")),
+        }
+        cx.notify();
     }
 
     pub fn copy_path(&mut self, cx: &mut Context<Self>) {
@@ -2508,6 +2619,91 @@ impl FilesApp {
                 cx.notify();
             }
         }
+    }
+
+    pub fn new_folder_with_selection(&mut self, cx: &mut Context<Self>) {
+        if self.pane().in_trash() || self.pane().search.is_some() || fsops::is_home_page(&self.pane().path) {
+            return;
+        }
+        if self.pane().in_archive() {
+            self.say("Archives are read-only here. Extract first to change them.");
+            return;
+        }
+        let items = self.pane().selected_paths();
+        if items.is_empty() {
+            return;
+        }
+        let dir = self.pane().path.clone();
+        let path = fsops::unique_dest(&dir, "New folder", true);
+        if let Err(e) = fs::create_dir(&path) {
+            self.say(format!("Couldn't create: {e}"));
+            cx.notify();
+            return;
+        }
+        self.push_undo(Undo::Created(path.clone()));
+        self.transfer_to(items, path, true, cx);
+    }
+
+    pub fn create_links_selected(&mut self, cx: &mut Context<Self>) {
+        if self.pane().in_trash() || self.pane().in_archive() || fsops::is_home_page(&self.pane().path) {
+            self.say("Open a folder to create a link");
+            cx.notify();
+            return;
+        }
+        let dir = self.pane().path.clone();
+        let items = self.pane().selected_paths();
+        if items.is_empty() {
+            return;
+        }
+        let mut created = Vec::new();
+        for src in &items {
+            match fsops::link_here(src, &dir) {
+                Ok(link) => created.push(link),
+                Err(e) => {
+                    self.say(format!("Couldn't create a link: {e}"));
+                    break;
+                }
+            }
+        }
+        if !created.is_empty() {
+            for link in &created {
+                self.push_undo(Undo::Created(link.clone()));
+            }
+            self.reload_all();
+            self.pane_mut().select_paths(&created);
+            self.say(format!("Created {} link{}", created.len(), plural(created.len())));
+        }
+        self.changed(cx);
+    }
+
+    pub fn transfer_selected_to(&mut self, dest: PathBuf, cut: bool, cx: &mut Context<Self>) {
+        let items = self.pane().selected_paths();
+        if items.is_empty() {
+            return;
+        }
+        if items.iter().any(|p| p == &dest) {
+            self.say("Choose a different folder");
+            cx.notify();
+            return;
+        }
+        self.transfer_to(items, dest, cut, cx);
+    }
+
+    pub fn pick_transfer_folder(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let items = self.pane().selected_paths();
+        if items.is_empty() {
+            return;
+        }
+        let dest = if fsops::is_home_page(&self.pane().path) { fsops::home_dir() } else { self.pane().path.clone() };
+        self.set_dialog(Dialog::PickFolder {
+            title: if cut { "Move to".into() } else { "Copy to".into() },
+            folders: fsops::list_subfolders(&dest),
+            dest,
+            items,
+            cut,
+            extract: false,
+        });
+        cx.notify();
     }
 
     pub fn begin_rename(&mut self, cx: &mut Context<Self>) {
@@ -3039,6 +3235,10 @@ impl FilesApp {
     }
 
     pub fn on_escape(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_reset.is_some() {
+            self.cancel_reset(cx);
+            return;
+        }
         if let Some(menu) = self.menu.as_mut() {
             if menu.open_sub.is_some() {
                 menu.open_sub = None;
@@ -4345,4 +4545,29 @@ fn archive_drop_target(dest: &Path, pane: &crate::model::Pane) -> Option<(PathBu
         return Some((pane.path.clone(), pane.archive_inner.clone().unwrap_or_default()));
     }
     None
+}
+
+fn pick_save_path(name: &str) -> Option<PathBuf> {
+    let start = fsops::home_dir().join(name);
+    let out = crate::cmd::Command::new("zenity")
+        .args(["--file-selection", "--save", "--confirm-overwrite", "--title=Export settings", &format!("--filename={}", start.display())])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn pick_open_path() -> Option<PathBuf> {
+    let out = crate::cmd::Command::new("zenity")
+        .args(["--file-selection", "--title=Import settings"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }

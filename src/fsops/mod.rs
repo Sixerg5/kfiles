@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Instant, SystemTime},
 };
@@ -1913,12 +1913,28 @@ NAME="nvme0n1p3" PATH="/dev/nvme0n1p3" LABEL="Windows" FSTYPE="ntfs" SIZE="20000
         let slots = cached_folder_previews(&pics, modified);
         assert_eq!(slots.len(), 4, "{slots:?}");
         assert!(slots.first().is_some());
+        let fitted = display_bitmap(&out, 48, 36);
+        let fitted_img = image::open(&fitted).unwrap();
+        assert_eq!((fitted_img.width(), fitted_img.height()), (48, 36));
         let empty = d.join("Empty");
         fs::create_dir_all(&empty).unwrap();
         assert!(make_folder_preview(&empty).is_none());
         invalidate_folder_previews(&pics);
         assert!(cached_folder_previews(&pics, modified).is_empty(), "overwritten media must drop cached folder faces");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fluent_folder_icon_body_is_hollow() {
+        let src = Path::new("/usr/share/icons/Fluent-dark/22/places/folder.svg");
+        if !src.is_file() {
+            return;
+        }
+        init_icon_theme();
+        set_icon_scale(1.0);
+        let found = lookup_icon(&["folder".to_string()]).expect("folder");
+        let png = display_icon(&found, 128, Some(0xf2f2f2));
+        assert!(icon_body_is_hollow(&png), "Fluent folder outline should stay open in the middle");
     }
 
     #[test]
@@ -2564,6 +2580,26 @@ Bit depth                                : 32 bits
             let avg = ink.iter().map(|p| p[0] as u32).sum::<u32>() / ink.len() as u32;
             assert!(avg < 80, "{name} stayed light on a light theme (avg {avg})");
         }
+    }
+
+    #[test]
+    fn sidebar_place_icons_rasterize_at_the_screen_size() {
+        init_icon_theme();
+        set_icon_scale(1.0);
+        let found = lookup_icon(&["folder-download".to_string(), "folder".to_string()]).expect("folder-download");
+        let px = icon_raster_px(20.);
+        assert_eq!(px, 20);
+        let png = display_icon(&found, px, Some(0xf2f2f2));
+        let bytes = fs::read(&png).unwrap_or_default();
+        assert!(bytes.starts_with(b"\x89PNG"), "sidebar icon did not rasterize");
+        let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(img.width(), 20);
+        assert_eq!(img.height(), 20);
+        let opaque = img.pixels().filter(|p| p[3] > 20).count();
+        assert!(opaque > 20, "sidebar icon rasterized blank ({opaque} opaque pixels)");
+        set_icon_scale(2.0);
+        assert_eq!(icon_raster_px(20.), 40);
+        set_icon_scale(1.0);
     }
 
     #[test]

@@ -8,6 +8,9 @@ use super::*;
 
 pub(crate) static ICON_THEME: OnceLock<String> = OnceLock::new();
 pub(crate) static ICON_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<Path>>>>> = LazyLock::new(Default::default);
+/// Window scale in thousandths. GPUI maps one PNG pixel to one logical pixel, so a
+/// 2× raster shown at the UI size is scaled back down and the strokes go soft.
+static ICON_SCALE_MILLI: AtomicU32 = AtomicU32::new(1000);
 
 /// KDE's configured icon theme, then GTK's, then hicolor.
 pub fn init_icon_theme() {
@@ -41,6 +44,19 @@ pub fn icon_for_path(path: &Path) -> Option<Arc<Path>> {
 /// Largest canvas we ask GPUI to rasterize theme SVGs onto. Grid icons go up to 160 px,
 /// and many Breeze files declare a 16–32 px width even when the artwork is detailed.
 pub(crate) const ICON_CANVAS: u32 = 192;
+
+/// Remember the window scale so icon rasters match the pixels on screen.
+pub fn set_icon_scale(scale: f32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let milli = (scale * 1000.0).round() as u32;
+    ICON_SCALE_MILLI.store(milli.max(1), AtomicOrdering::Relaxed);
+}
+
+/// Rasterize a theme SVG at the size it will occupy on screen.
+pub fn icon_raster_px(size: f32) -> u32 {
+    let scale = ICON_SCALE_MILLI.load(AtomicOrdering::Relaxed) as f32 / 1000.0;
+    ((size * scale).round() as u32).max(1)
+}
 
 /// Write a bundled monochrome SVG into the icon cache and return the prepared path.
 pub fn bundled_icon(name: &str, svg: &str) -> Option<Arc<Path>> {
@@ -280,6 +296,60 @@ pub(crate) fn svg_text_is_single_paint(text: &str) -> bool {
     paints.sort();
     paints.dedup();
     paints.len() == 1
+}
+
+/// True when the middle of a folder icon is see-through, so a preview can sit
+/// behind the outline instead of covering it.
+pub fn icon_body_is_hollow(path: &Path) -> bool {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.get(path).copied()) {
+        return hit;
+    }
+    let hollow = image::open(path)
+        .ok()
+        .map(|img| {
+            let img = img.to_rgba8();
+            if img.width() < 4 || img.height() < 4 {
+                return false;
+            }
+            let x = img.width() / 2;
+            let y = img.height() * 3 / 5;
+            img.get_pixel(x, y)[3] < 20
+        })
+        .unwrap_or(false);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(path.to_path_buf(), hollow);
+    }
+    hollow
+}
+
+/// Scale a thumbnail or folder preview to the pixels it occupies on screen.
+/// GPUI has no mipmaps, so a 192 px preview drawn into a small folder slot aliases.
+pub fn display_bitmap(path: &Path, w: u32, h: u32) -> PathBuf {
+    let w = w.max(1);
+    let h = h.max(1);
+    let Ok(meta) = fs::metadata(path) else { return path.to_path_buf() };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{:x}", md5::compute(format!("{}:{mtime}:{w}x{h}:fit1", path.display()).as_bytes()));
+    let dir = cache_dir().join("preview-fit");
+    let out = dir.join(format!("{key}.png"));
+    if out.is_file() {
+        return out;
+    }
+    let Ok(img) = image::open(path) else { return path.to_path_buf() };
+    if img.width() == w && img.height() == h {
+        return path.to_path_buf();
+    }
+    let fitted = img.resize_to_fill(w, h, image::imageops::FilterType::Lanczos3);
+    if fs::create_dir_all(&dir).is_err() || fitted.save(&out).is_err() {
+        return path.to_path_buf();
+    }
+    out
 }
 
 /// True when a rasterized icon actually paints pixels. A theme file that resolves

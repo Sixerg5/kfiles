@@ -669,10 +669,16 @@ pub enum MenuAction {
     NewFolder,
     NewFile,
     NewText,
+    NewFolderWithSelection,
+    CreateLink,
     Properties,
     CopyPath,
     CopyUri,
     Duplicate,
+    CopyTo(PathBuf),
+    MoveTo(PathBuf),
+    CopyToPick,
+    MoveToPick,
     PasteInto(PathBuf),
     ExtractTo,
     OpenContaining,
@@ -856,6 +862,8 @@ pub enum Dialog {
         dest: PathBuf,
         folders: Vec<(String, PathBuf)>,
         items: Vec<PathBuf>,
+        cut: bool,
+        extract: bool,
     },
     PickDefaultApp {
         path: PathBuf,
@@ -873,6 +881,12 @@ pub enum NewKind {
     Folder,
     File,
     Text,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResetAsk {
+    Settings,
+    Shortcuts,
 }
 
 pub enum OpState {
@@ -1051,6 +1065,8 @@ pub struct Config {
     pub menu_mount: bool,
     pub menu_exec: bool,
     pub menu_copy_uri: bool,
+    /// Send by Email in the context menu. Off by default.
+    pub menu_email: bool,
     /// Extra tag names beyond the six colour presets.
     pub custom_tags: Vec<String>,
     pub folder_previews: bool,
@@ -1207,7 +1223,7 @@ impl Config {
             menu_image: true,
             menu_checksums: false,
             menu_copy_name: false,
-            menu_copy_path: false,
+            menu_copy_path: true,
             menu_terminal: true,
             menu_editor: true,
             menu_share: true,
@@ -1222,6 +1238,7 @@ impl Config {
             menu_mount: false,
             menu_exec: false,
             menu_copy_uri: false,
+            menu_email: false,
             custom_tags: Vec::new(),
             folder_previews: true,
             folder_counts: false,
@@ -1269,13 +1286,19 @@ impl Config {
     }
 
     pub fn load() -> Self {
+        let Ok(raw) = fs::read_to_string(fsops::config_dir().join("config")) else { return Self::defaults() };
+        Self::parse(&raw)
+    }
+
+    /// Parse a saved config file. Missing keys keep the current defaults.
+    pub fn parse(raw: &str) -> Self {
         let mut cfg = Self::defaults();
-        let Ok(raw) = fs::read_to_string(fsops::config_dir().join("config")) else { return cfg };
         let mut saved_pins = Vec::new();
         let mut saw_pins = false;
         let mut saw_quick = false;
         let mut saw_menu_path = false;
         let mut saw_open_with_back = false;
+        let mut saw_copy_path_on = false;
         for line in raw.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let on = v == "1";
@@ -1414,6 +1437,8 @@ impl Config {
                 "menu_mount" => cfg.menu_mount = on,
                 "menu_exec" => cfg.menu_exec = on,
                 "menu_copy_uri" => cfg.menu_copy_uri = on,
+                "menu_email" => cfg.menu_email = on,
+                "copy_path_on" => saw_copy_path_on = on,
                 "folder_previews" => cfg.folder_previews = on,
                 "folder_counts" => cfg.folder_counts = on,
                 "dblclick_up" => cfg.dblclick_up = on,
@@ -1496,9 +1521,12 @@ impl Config {
         if !saw_menu_path {
             cfg.menu_checksums = false;
             cfg.menu_copy_name = false;
-            cfg.menu_copy_path = false;
             cfg.menu_delete = false;
             cfg.menu_hex = false;
+        }
+        // Copy path used to start off. Turn it on once, then keep the user's choice.
+        if !saw_copy_path_on {
+            cfg.menu_copy_path = true;
         }
         // Open With was hidden by an earlier default. Bring it back once, then keep the user's choice.
         if !saw_open_with_back {
@@ -1507,7 +1535,41 @@ impl Config {
         cfg
     }
 
-    pub fn save(&self) {
+    /// Everyday context-menu items. Advanced tools stay off.
+    pub fn apply_simple_menu(&mut self) {
+        self.menu_open_with = true;
+        self.menu_media = true;
+        self.menu_image = true;
+        self.menu_checksums = false;
+        self.menu_copy_name = false;
+        self.menu_copy_path = true;
+        self.menu_terminal = true;
+        self.menu_editor = true;
+        self.menu_share = true;
+        self.menu_compress = true;
+        self.menu_delete = false;
+        self.menu_hex = false;
+        self.menu_duplicate = true;
+        self.menu_run = false;
+        self.menu_mount = false;
+        self.menu_exec = false;
+        self.menu_copy_uri = false;
+        self.menu_email = false;
+    }
+
+    /// Extra file, archive, media and advanced actions. Delete and email stay off.
+    pub fn apply_power_menu(&mut self) {
+        self.apply_simple_menu();
+        self.menu_checksums = true;
+        self.menu_copy_name = true;
+        self.menu_hex = true;
+        self.menu_run = true;
+        self.menu_mount = true;
+        self.menu_exec = true;
+        self.menu_copy_uri = true;
+    }
+
+    pub fn encode(&self) -> String {
         let sort = self.sort_key.as_str();
         let theme = match self.theme {
             ThemeMode::System => "system",
@@ -1642,7 +1704,7 @@ impl Config {
              show_command_bar={}\nhide_single_tab={}\naddress_breadcrumbs={}\nsidebar_width={}\n\
              status_counts={}\nstatus_selection={}\nstatus_free={}\ngrid_sizes={}\nui_text={}\n\
              confirm_replace={}\nmiddle_click_tab={}\npreferred_terminal={}\npreferred_editor={}\n\
-             open_with_back=1\n",
+             open_with_back=1\nmenu_email={}\ncopy_path_on=1\n",
             b(self.menu_duplicate),
             b(self.menu_run),
             b(self.menu_mount),
@@ -1670,6 +1732,7 @@ impl Config {
             b(self.middle_click_tab),
             self.preferred_terminal,
             self.preferred_editor,
+            b(self.menu_email),
         ));
         s.push_str(&format!("verify_copy={}\n", b(self.verify_copy)));
         for (id, keys) in &self.shortcuts {
@@ -1688,9 +1751,13 @@ impl Config {
         for tag in &self.custom_tags {
             s.push_str(&format!("custom_tag={tag}\n"));
         }
+        s
+    }
+
+    pub fn save(&self) {
         let dir = fsops::config_dir();
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(dir.join("config"), s);
+        let _ = fs::write(dir.join("config"), self.encode());
     }
 
     pub fn opts(&self) -> ViewOpts {
@@ -1799,7 +1866,8 @@ mod tests {
         assert!(!cfg.menu_checksums);
         assert!(cfg.menu_open_with);
         assert!(!cfg.menu_copy_name);
-        assert!(!cfg.menu_copy_path);
+        assert!(cfg.menu_copy_path);
+        assert!(!cfg.menu_email);
         assert!(!cfg.menu_delete);
         assert!(!cfg.menu_hex);
         assert!(!cfg.restore_session);
@@ -1819,6 +1887,25 @@ mod tests {
         assert!(cfg.confirm_replace && cfg.middle_click_tab);
         assert_eq!(cfg.sidebar_width, SIDEBAR_W_DEFAULT);
         assert_eq!(cfg.ui_text, UI_TEXT_DEFAULT);
+        let old = Config::parse("animations=0\nanim_speed=fast\nmenu_copy_path=0\nmenu_share=1\n");
+        assert!(!old.animations);
+        assert!(matches!(old.anim_speed, AnimSpeed::Fast));
+        assert!(old.menu_copy_path, "old configs get Copy path once");
+        assert!(!old.menu_email);
+        let kept = Config::parse("menu_copy_path=0\ncopy_path_on=1\nmenu_email=1\nshortcut=copy:ctrl-c\n");
+        assert!(!kept.menu_copy_path);
+        assert!(kept.menu_email);
+        assert_eq!(kept.shortcuts.get("copy").map(String::as_str), Some("ctrl-c"));
+        let round = Config::parse(&kept.encode());
+        assert!(!round.menu_copy_path);
+        assert!(round.menu_email);
+        assert_eq!(round.shortcuts.get("copy").map(String::as_str), Some("ctrl-c"));
+        assert!(round.encode().contains("copy_path_on=1"));
+        let mut simple = Config::defaults();
+        simple.apply_power_menu();
+        assert!(simple.menu_checksums && simple.menu_hex && simple.menu_exec);
+        simple.apply_simple_menu();
+        assert!(!simple.menu_checksums && simple.menu_copy_path && !simple.menu_email);
         assert_eq!(step_sidebar(SIDEBAR_W_MIN, -1), SIDEBAR_W_MIN);
         assert_eq!(step_ui_text(UI_TEXT_MAX, 1), UI_TEXT_MAX);
         let (_, plain) = grid_dims_for(96, Density::Comfortable, false);

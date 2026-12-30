@@ -43,7 +43,7 @@ pub fn icon_named(name: &str, size: f32, color: u32) -> Option<AnyElement> {
     path.and_then(|p| {
         let svg_file = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         let tint = (svg_file && (fsops::svg_is_monochrome(&p) || fsops::svg_uses_theme_paint(&p) || fsops::svg_is_single_paint(&p))).then_some(color);
-        let shown = fsops::display_icon(&p, (size * 2.0).round() as u32, tint);
+        let shown = fsops::display_icon(&p, fsops::icon_raster_px(size), tint);
         if shown.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) && !fsops::raster_has_ink(&shown) {
             return None;
         }
@@ -82,7 +82,7 @@ pub fn icon_named_or(name: &str, size: f32, color: u32) -> AnyElement {
     for theme_name in [format!("{name}-symbolic"), name.to_string()] {
         if let Some(path) = fsops::lookup_icon_in("breeze", &theme_name).or_else(|| fsops::lookup_icon_in("breeze-dark", &theme_name)) {
             let tint = (fsops::svg_is_monochrome(&path) || fsops::svg_uses_theme_paint(&path) || fsops::svg_is_single_paint(&path)).then_some(color);
-            let shown = fsops::display_icon(&path, (size * 2.0).round() as u32, tint);
+            let shown = fsops::display_icon(&path, fsops::icon_raster_px(size), tint);
             if fsops::raster_has_ink(&shown) {
                 return img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element();
             }
@@ -213,6 +213,12 @@ impl FilesApp {
         if self.cfg.menu_duplicate {
             v.push(MenuItem::new("Duplicate", MenuAction::Duplicate).icon("edit-duplicate"));
         }
+        if !pane.in_archive() && pane.search.is_none() && !fsops::is_home_page(&pane.path) {
+            v.push(MenuItem::new("Create link", MenuAction::CreateLink).icon("insert-link"));
+            v.push(MenuItem::new("New folder with selection", MenuAction::NewFolderWithSelection).icon("folder-new"));
+            v.push(MenuItem::submenu("Copy to…", self.transfer_dest_items(false)).icon("edit-copy"));
+            v.push(MenuItem::submenu("Move to…", self.transfer_dest_items(true)).icon("edit-cut"));
+        }
         if self.tab().panes.len() > 1 {
             v.push(MenuItem::new("Copy to Other Pane", MenuAction::CopyToOther).shortcut("Alt+C"));
             v.push(MenuItem::new("Move to Other Pane", MenuAction::MoveToOther).shortcut("Alt+M"));
@@ -271,16 +277,6 @@ impl FilesApp {
             }
             v.push(MenuItem::submenu("Image", sub).icon(fsops::icon_for_bin("gwenview").unwrap_or_else(|| "image-x-generic".into())));
         }
-        if self.cfg.menu_checksums && sel.iter().any(|e| !e.is_dir) && !pane.in_archive() {
-            v.push(MenuItem::submenu(
-                "Checksums",
-                vec![
-                    MenuItem::new("Copy MD5", MenuAction::CopyHash("md5")),
-                    MenuItem::new("Copy SHA-1", MenuAction::CopyHash("sha1")),
-                    MenuItem::new("Copy SHA-256", MenuAction::CopyHash("sha256")),
-                ],
-            ).icon("document-properties"));
-        }
         if self.cfg.menu_editor && !self.cfg.menu_open_with && single && !sel[0].is_dir && !pane.in_archive() {
             if let Some(bin) = fsops::first_tool(&["kate", "kwrite", "code", "codium", "gedit", "xed", "mousepad"]) {
                 let name = match bin {
@@ -303,17 +299,14 @@ impl FilesApp {
             if let Some(bin) = fsops::bluetooth_send_tool() {
                 share.push(app_item("Send with Bluetooth", MenuAction::ShareBluetooth, bin, "bluetooth"));
             }
-            if fsops::has_tool("xdg-email") {
-                share.push(MenuItem::new("Send by Email", MenuAction::ShareEmail).icon("mail-send"));
-            }
             if share.len() == 1 {
                 v.push(share.remove(0));
             } else if !share.is_empty() {
                 v.push(MenuItem::submenu("Share", share).icon("document-share"));
             }
         }
-        if self.cfg.menu_exec && sel.iter().any(|e| e.path.is_file() && !fsops::is_executable(&e.path)) {
-            v.push(MenuItem::new("Make Executable", MenuAction::MakeExecutable).icon("application-x-executable"));
+        if self.cfg.menu_email && !pane.in_archive() && fsops::has_tool("xdg-email") {
+            v.push(MenuItem::new("Send by Email", MenuAction::ShareEmail).icon("mail-send"));
         }
         if sel.len() == 2 && !pane.in_archive() {
             if let Some(cmp) = fsops::first_tool(&["meld", "kompare", "kdiff3"]) {
@@ -325,17 +318,15 @@ impl FilesApp {
                 v.push(app_item(format!("Compare with {name}"), MenuAction::CompareFiles, cmp, "document-open"));
             }
         }
-        if self.cfg.menu_hex && single && !sel[0].is_dir && !pane.in_archive() {
-            v.push(MenuItem::new("Hex dump…", MenuAction::HexDump).icon("text-x-hex"));
-        }
         if self.cfg.menu_copy_name {
             v.push(MenuItem::new("Copy file name", MenuAction::CopyName).icon("edit-copy"));
         }
         if self.cfg.menu_copy_path {
-            v.push(MenuItem::new("Copy Location", MenuAction::CopyPath).icon("edit-copy").shortcut("Ctrl+Shift+C"));
+            v.push(MenuItem::new("Copy path", MenuAction::CopyPath).icon("edit-copy").shortcut("Ctrl+Shift+C"));
         }
-        if self.cfg.menu_copy_uri {
-            v.push(MenuItem::new("Copy as URI", MenuAction::CopyUri).icon("edit-copy"));
+        let advanced = self.advanced_menu_items(&sel, pane.in_archive());
+        if !advanced.is_empty() {
+            v.push(MenuItem::submenu("Advanced", advanced).icon("configure"));
         }
         if self.cfg.tags {
             let mut tags: Vec<MenuItem> = self
@@ -398,9 +389,7 @@ impl FilesApp {
             let term = fsops::first_tool(&["konsole", "gnome-terminal", "kitty", "alacritty", "wezterm", "foot", "xterm"]).unwrap_or("konsole");
             v.push(app_item("Open Terminal Here", MenuAction::OpenTerminal, term, "utilities-terminal").shortcut("F4"));
         }
-        v.push(MenuItem::new("Select All", MenuAction::SelectAll).icon("edit-select-all").shortcut("Ctrl+A"));
         v.push(MenuItem::new("Select by Name…", MenuAction::SelectByName).icon("edit-select-all"));
-        v.push(MenuItem::new("Invert Selection", MenuAction::InvertSelection).icon("edit-select-invert"));
         let folder = pane.path.clone();
         if folder.is_dir() {
             v.extend(service_menu_items(&[folder]));
@@ -421,6 +410,60 @@ impl FilesApp {
         v.push(MenuItem::sep());
         v.push(MenuItem::new("Properties", MenuAction::Properties).icon("document-properties").shortcut("Alt+Enter"));
         v
+    }
+
+    fn transfer_dest_items(&self, cut: bool) -> Vec<MenuItem> {
+        let here = self.pane().path.clone();
+        let selected = self.pane().selected_paths();
+        let mut seen = Vec::new();
+        let mut items = Vec::new();
+        let push = |path: PathBuf, items: &mut Vec<MenuItem>, seen: &mut Vec<PathBuf>| {
+            if !path.is_dir() || path == here || selected.iter().any(|p| p == &path) || seen.contains(&path) {
+                return;
+            }
+            seen.push(path.clone());
+            let label = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+            let action = if cut { MenuAction::MoveTo(path) } else { MenuAction::CopyTo(path) };
+            items.push(MenuItem::new(label, action).icon("folder"));
+        };
+        for pin in &self.cfg.pins {
+            push(pin.clone(), &mut items, &mut seen);
+        }
+        for dir in &self.cfg.recent_dirs {
+            push(dir.clone(), &mut items, &mut seen);
+        }
+        if !items.is_empty() {
+            items.push(MenuItem::sep());
+        }
+        items.push(MenuItem::new("Choose folder…", if cut { MenuAction::MoveToPick } else { MenuAction::CopyToPick }).icon("folder"));
+        items
+    }
+
+    fn advanced_menu_items(&self, sel: &[&crate::fsops::Entry], in_archive: bool) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        if in_archive {
+            return items;
+        }
+        if self.cfg.menu_checksums && sel.iter().any(|e| !e.is_dir) {
+            items.push(MenuItem::submenu(
+                "Checksums",
+                vec![
+                    MenuItem::new("Copy MD5", MenuAction::CopyHash("md5")),
+                    MenuItem::new("Copy SHA-1", MenuAction::CopyHash("sha1")),
+                    MenuItem::new("Copy SHA-256", MenuAction::CopyHash("sha256")),
+                ],
+            ).icon("document-properties"));
+        }
+        if self.cfg.menu_hex && sel.len() == 1 && !sel[0].is_dir {
+            items.push(MenuItem::new("Hex dump…", MenuAction::HexDump).icon("text-x-hex"));
+        }
+        if self.cfg.menu_copy_uri {
+            items.push(MenuItem::new("Copy as URI", MenuAction::CopyUri).icon("edit-copy"));
+        }
+        if self.cfg.menu_exec && sel.iter().any(|e| e.path.is_file() && !fsops::is_executable(&e.path)) {
+            items.push(MenuItem::new("Make Executable", MenuAction::MakeExecutable).icon("application-x-executable"));
+        }
+        items
     }
 
     pub fn compress_menu_items(&self) -> Vec<MenuItem> {
@@ -580,6 +623,12 @@ impl FilesApp {
             MenuAction::Trash => self.trash_selected(cx),
             MenuAction::DeletePermanent => self.ask_delete_permanent(cx),
             MenuAction::NewFolder => self.new_item(NewKind::Folder, cx),
+            MenuAction::NewFolderWithSelection => self.new_folder_with_selection(cx),
+            MenuAction::CreateLink => self.create_links_selected(cx),
+            MenuAction::CopyTo(dest) => self.transfer_selected_to(dest, false, cx),
+            MenuAction::MoveTo(dest) => self.transfer_selected_to(dest, true, cx),
+            MenuAction::CopyToPick => self.pick_transfer_folder(false, cx),
+            MenuAction::MoveToPick => self.pick_transfer_folder(true, cx),
             MenuAction::NewFile => self.new_item(NewKind::File, cx),
             MenuAction::NewText => self.new_item(NewKind::Text, cx),
             MenuAction::Properties => self.open_properties(cx),
@@ -1413,6 +1462,243 @@ impl FilesApp {
         div().pt_3().pb_1().text_sm().text_color(rgb(self.theme.dim)).child(text)
     }
 
+    fn indent_setting(&self, row: Div) -> Div {
+        row.ml_4()
+    }
+
+    fn group_toggle_setting(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        expand_id: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        on: bool,
+        open: bool,
+        f: fn(&mut Config),
+        toggle: fn(&mut FilesApp),
+    ) -> Div {
+        if !self.setting_visible(label, hint) {
+            return div();
+        }
+        let t = self.theme;
+        let pill = div()
+            .id(id)
+            .flex()
+            .items_center()
+            .flex_none()
+            .w(px(44.))
+            .h(px(26.))
+            .px(px(3.))
+            .rounded_full()
+            .cursor_pointer()
+            .bg(rgb(if on { t.accent } else { t.border }))
+            .child({
+                let knob = div().w(px(20.)).h(px(20.)).rounded_full().bg(rgb(0xffffff));
+                if self.cfg.animations {
+                    knob.with_spring(
+                        (id, 1usize),
+                        SpringAnimation::new(SpringConfig::new(420.0, 32.0, 1.0)).to(if on { 1.0f32 } else { 0.0 }),
+                        |el, v| el.ml(px(18.0 * v)),
+                    )
+                    .into_any_element()
+                } else {
+                    knob.ml(px(if on { 18. } else { 0. })).into_any_element()
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                f(&mut this.cfg);
+                this.after_cfg_change(cx);
+            }));
+        self.setting_row(
+            label,
+            hint,
+            div().flex().flex_row().items_center().gap_1().child(self.expand_button(cx, expand_id, open, toggle)).child(pill),
+        )
+    }
+
+    fn status_bar_group(&self, cx: &mut Context<Self>) -> Div {
+        let searching = !self.setting_query().trim().is_empty();
+        let child_match = self.setting_visible("Status bar item count", "Folders and files in the current location")
+            || self.setting_visible("Status bar selection", "Name and size of the selected items")
+            || self.setting_visible("Status bar free space", "");
+        let parent_match = self.setting_visible("Show status bar", "");
+        let mut col = div().flex().flex_col();
+        if parent_match || (searching && child_match) {
+            col = col.child(self.group_toggle_setting(
+                cx,
+                "s-sb",
+                "s-sb-exp",
+                "Show status bar",
+                "",
+                self.cfg.status_bar,
+                self.settings_status_open,
+                |c| c.status_bar = !c.status_bar,
+                |this| this.settings_status_open = !this.settings_status_open,
+            ));
+        }
+        let show_children = if searching {
+            child_match
+        } else {
+            self.cfg.status_bar && self.settings_status_open
+        };
+        if show_children {
+            col = col
+                .child(self.indent_setting(self.toggle_setting(cx, "s-scount", "Status bar item count", "Folders and files in the current location", self.cfg.status_counts, |c| c.status_counts = !c.status_counts)))
+                .child(self.indent_setting(self.toggle_setting(cx, "s-ssel", "Status bar selection", "Name and size of the selected items", self.cfg.status_selection, |c| c.status_selection = !c.status_selection)))
+                .child(self.indent_setting(self.toggle_setting(cx, "s-sfree", "Status bar free space", "", self.cfg.status_free, |c| c.status_free = !c.status_free)));
+        }
+        col
+    }
+
+    fn transparency_group(&self, cx: &mut Context<Self>) -> Div {
+        let searching = !self.setting_query().trim().is_empty();
+        let child_match = self.setting_visible("Backdrop", "")
+            || self.setting_visible("Window opacity", "Tabs, toolbar, sidebar and status bar")
+            || self.setting_visible("Listing opacity", "Kept a little more solid so names stay readable")
+            || self.setting_visible("Menu opacity", "Context menus, dialogs and the command palette");
+        let parent_match = self.setting_visible("Transparency", "Lets the desktop show through the window. Needs a compositor.");
+        let mut col = div().flex().flex_col();
+        if parent_match || (searching && child_match) {
+            col = col.child(self.group_toggle_setting(
+                cx,
+                "s-trans",
+                "s-trans-exp",
+                "Transparency",
+                "Lets the desktop show through the window. Needs a compositor.",
+                self.cfg.transparency,
+                self.settings_transparency_open,
+                |c| c.transparency = !c.transparency,
+                |this| this.settings_transparency_open = !this.settings_transparency_open,
+            ));
+        }
+        let show_children = if searching {
+            child_match
+        } else {
+            self.cfg.transparency && self.settings_transparency_open
+        };
+        if show_children {
+            col = col
+                .child(self.indent_setting(self.segment_setting(cx, "s-back", "Backdrop", "", &["Clear", "Blurred"], if self.cfg.backdrop == Backdrop::Clear { 0 } else { 1 }, |c, i| {
+                    c.backdrop = if i == 0 { Backdrop::Clear } else { Backdrop::Blurred }
+                })))
+                .child(self.indent_setting(self.stepper_setting(cx, ("s-opm", "s-opp"), "Window opacity", "Tabs, toolbar, sidebar and status bar", format!("{}%", self.cfg.opacity), |c| c.opacity = step_opacity(c.opacity, -1, OPACITY_MIN), |c| c.opacity = step_opacity(c.opacity, 1, OPACITY_MIN))))
+                .child(self.indent_setting(self.stepper_setting(cx, ("s-com", "s-cop"), "Listing opacity", "Kept a little more solid so names stay readable", format!("{}%", self.cfg.content_opacity), |c| c.content_opacity = step_opacity(c.content_opacity, -1, CONTENT_OPACITY_MIN), |c| c.content_opacity = step_opacity(c.content_opacity, 1, CONTENT_OPACITY_MIN))))
+                .child(self.indent_setting(self.stepper_setting(cx, ("s-mem", "s-mep"), "Menu opacity", "Context menus, dialogs and the command palette", format!("{}%", self.cfg.menu_opacity), |c| c.menu_opacity = step_opacity(c.menu_opacity, -1, MENU_OPACITY_MIN), |c| c.menu_opacity = step_opacity(c.menu_opacity, 1, MENU_OPACITY_MIN))));
+        }
+        col
+    }
+
+    fn reset_confirm_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let kind = self.confirm_reset?;
+        let t = self.theme;
+        let (title, body) = match kind {
+            ResetAsk::Settings => ("Reset all settings?", "This restores every setting and shortcut to the defaults. Pins and saved network places stay."),
+            ResetAsk::Shortcuts => ("Reset all shortcuts?", "Every shortcut goes back to its default keys."),
+        };
+        Some(
+            deferred(
+                div()
+                    .id("reset-confirm")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(0x00000099))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.cancel_reset(cx)))
+                    .child(
+                        div()
+                            .id("reset-confirm-card")
+                            .w(px(420.))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .rounded_xl()
+                            .bg(wash(t.menu, self.cfg.menu_alpha()))
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(div().text_lg().child(title))
+                            .child(div().text_color(rgb(t.dim)).child(body))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(dialog_button(t, "reset-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| this.cancel_reset(cx))))
+                                    .child(dialog_button(t, "reset-ok", "Reset", true).on_click(cx.listener(|this, _, _, cx| this.confirm_reset_now(cx)))),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+        )
+    }
+
+    fn expand_button(&self, cx: &mut Context<Self>, id: &'static str, open: bool, toggle: fn(&mut FilesApp)) -> Stateful<Div> {
+        let t = self.theme;
+        div()
+            .id(id)
+            .w(px(28.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .text_color(rgb(t.dim))
+            .hover(|s| s.bg(wash(t.hover, 0.95)))
+            .child(if open { "▾" } else { "▸" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                cx.notify();
+            }))
+    }
+
+    fn action_setting(&self, cx: &mut Context<Self>, id: &'static str, label: &'static str, hint: &'static str, button: &'static str, click: fn(&mut FilesApp, &mut Context<FilesApp>)) -> Div {
+        let t = self.theme;
+        let btn = div()
+            .id(id)
+            .px_3()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .rounded_lg()
+            .cursor_pointer()
+            .bg(wash(t.hover, 0.95))
+            .hover(|s| s.bg(rgb(t.selected)))
+            .child(button)
+            .on_click(cx.listener(move |this, _, _, cx| click(this, cx)));
+        self.setting_row(label, hint, btn)
+    }
+
+    fn preset_setting(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let btn = |id: &'static str, label: &'static str, power: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .rounded_lg()
+                .cursor_pointer()
+                .bg(wash(t.hover, 0.95))
+                .hover(|s| s.bg(rgb(t.selected)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.apply_menu_preset(power, cx)))
+        };
+        self.setting_row(
+            "Context menu preset",
+            "Simple keeps everyday actions. Power user turns on the extra tools.",
+            div().flex().flex_row().gap_2().child(btn("s-preset-simple", "Simple", false)).child(btn("s-preset-power", "Power user", true)),
+        )
+    }
+
     fn tool_setting(&self, cx: &mut Context<Self>, id: &'static str, label: &'static str, hint: &'static str, current: &str, terminal: bool) -> Div {
         let t = self.theme;
         let shown = if current.is_empty() { "Automatic".to_string() } else { current.to_string() };
@@ -1699,11 +1985,11 @@ impl FilesApp {
                         ),
                     )
             }
-            Dialog::PickFolder { title, dest, folders, .. } => {
+            Dialog::PickFolder { title, dest, folders, extract, cut, .. } => {
                 let title = title.clone();
                 let dest_label = dest.display().to_string();
                 let folders = folders.clone();
-                let action_label = "Extract here";
+                let action_label = if *extract { "Extract here" } else if *cut { "Move here" } else { "Copy here" };
                 let mut list = div().id("pick-folders").flex().flex_col().gap_1().max_h(px(280.)).overflow_y_scroll();
                 for (i, (name, path)) in folders.into_iter().enumerate() {
                     let path = path.clone();
@@ -2256,10 +2542,7 @@ impl FilesApp {
                             }
                         }),
                         self.toggle_setting(cx, "s-chk", "Show selection checkboxes", "Tick several files without holding Ctrl", cfg.checkboxes, |c| c.checkboxes = !c.checkboxes),
-                        self.toggle_setting(cx, "s-sb", "Show status bar", "", cfg.status_bar, |c| c.status_bar = !c.status_bar),
-                        self.toggle_setting(cx, "s-scount", "Status bar item count", "Folders and files in the current location", cfg.status_counts, |c| c.status_counts = !c.status_counts),
-                        self.toggle_setting(cx, "s-ssel", "Status bar selection", "Name and size of the selected items", cfg.status_selection, |c| c.status_selection = !c.status_selection),
-                        self.toggle_setting(cx, "s-sfree", "Status bar free space", "", cfg.status_free, |c| c.status_free = !c.status_free),
+                        self.status_bar_group(cx),
                         self.toggle_setting(cx, "s-cmd", "Show command bar", "New, Cut, Copy, Sort and View. The keyboard and the right-click menu stay available when this is off. Ctrl+, still opens Settings.", cfg.show_command_bar, |c| c.show_command_bar = !c.show_command_bar),
                         self.toggle_setting(cx, "s-hidetab", "Hide the tab strip for one tab", "The strip comes back when a second tab is open. Ctrl+T still opens a tab.", cfg.hide_single_tab, |c| c.hide_single_tab = !c.hide_single_tab),
                         self.segment_setting(cx, "s-addr", "Address bar", "Breadcrumbs, or the full path as one line", &["Breadcrumbs", "Full path"], if cfg.address_breadcrumbs { 0 } else { 1 }, |c, i| c.address_breadcrumbs = i == 0),
@@ -2292,6 +2575,9 @@ impl FilesApp {
                         }),
                         self.toggle_setting(cx, "s-fsz", "Show folder sizes", "Calculated in the background. Can be slow on large trees.", cfg.folder_sizes, |c| c.folder_sizes = !c.folder_sizes),
                         self.toggle_setting(cx, "s-arch", "Browse archives like folders", "Off: archives open in the default app instead", cfg.browse_archives, |c| c.browse_archives = !c.browse_archives),
+                        self.section_label("Settings file"),
+                        self.action_setting(cx, "s-export", "Export settings", "Save settings and shortcuts to a file", "Export…", |this, cx| this.export_settings(cx)),
+                        self.action_setting(cx, "s-import", "Import settings", "Replace settings and shortcuts from a file", "Import…", |this, cx| this.import_settings(cx)),
                     ],
                     3 => vec![
                         self.section_label("Appearance"),
@@ -2306,46 +2592,54 @@ impl FilesApp {
                                 _ => ThemeMode::System,
                             }
                         }),
-                        self.toggle_setting(cx, "s-anim", "Animations", "Menus, dialogs, folder changes and progress", cfg.animations, |c| c.animations = !c.animations),
-                        self.segment_setting(cx, "s-speed", "Animation speed", cfg.anim_speed.label(), &["Slow", "Normal", "Fast"], match cfg.anim_speed {
-                            AnimSpeed::Slow => 0,
-                            AnimSpeed::Normal => 1,
-                            AnimSpeed::Fast => 2,
+                        self.segment_setting(cx, "s-anim", "Animations", "Menus, dialogs, folder changes, progress and speed", &["Off", "Slow", "Normal", "Fast"], if !cfg.animations {
+                            0
+                        } else {
+                            match cfg.anim_speed {
+                                AnimSpeed::Slow => 1,
+                                AnimSpeed::Normal => 2,
+                                AnimSpeed::Fast => 3,
+                            }
                         }, |c, i| {
-                            c.anim_speed = match i {
-                                0 => AnimSpeed::Slow,
-                                2 => AnimSpeed::Fast,
-                                _ => AnimSpeed::Normal,
+                            if i == 0 {
+                                c.animations = false;
+                            } else {
+                                c.animations = true;
+                                c.anim_speed = match i {
+                                    1 => AnimSpeed::Slow,
+                                    3 => AnimSpeed::Fast,
+                                    _ => AnimSpeed::Normal,
+                                };
                             }
                         }),
-                        self.toggle_setting(cx, "s-trans", "Transparency", "Lets the desktop show through the window. Needs a compositor.", cfg.transparency, |c| c.transparency = !c.transparency),
-                        self.segment_setting(cx, "s-back", "Backdrop", "", &["Clear", "Blurred"], if cfg.backdrop == Backdrop::Clear { 0 } else { 1 }, |c, i| {
-                            c.backdrop = if i == 0 { Backdrop::Clear } else { Backdrop::Blurred }
-                        }),
-                        self.stepper_setting(cx, ("s-opm", "s-opp"), "Window opacity", "Tabs, toolbar, sidebar and status bar", format!("{}%", cfg.opacity), |c| c.opacity = step_opacity(c.opacity, -1, OPACITY_MIN), |c| c.opacity = step_opacity(c.opacity, 1, OPACITY_MIN)),
-                        self.stepper_setting(cx, ("s-com", "s-cop"), "Listing opacity", "Kept a little more solid so names stay readable", format!("{}%", cfg.content_opacity), |c| c.content_opacity = step_opacity(c.content_opacity, -1, CONTENT_OPACITY_MIN), |c| c.content_opacity = step_opacity(c.content_opacity, 1, CONTENT_OPACITY_MIN)),
-                        self.stepper_setting(cx, ("s-mem", "s-mep"), "Menu opacity", "Context menus, dialogs and the command palette", format!("{}%", cfg.menu_opacity), |c| c.menu_opacity = step_opacity(c.menu_opacity, -1, MENU_OPACITY_MIN), |c| c.menu_opacity = step_opacity(c.menu_opacity, 1, MENU_OPACITY_MIN)),
+                        self.transparency_group(cx),
                         self.stepper_setting(cx, ("s-txm", "s-txp"), "Interface text size", "Separate from icon size", format!("{} px", cfg.ui_text), |c| c.ui_text = step_ui_text(c.ui_text, -1), |c| c.ui_text = step_ui_text(c.ui_text, 1)),
                     ],
                     4 => vec![
                         self.section_label("Context menu"),
+                        self.preset_setting(cx),
+                        self.section_label("Files"),
                         self.toggle_setting(cx, "s-mow", "Open With", "Installed apps that can open the selected file", cfg.menu_open_with, |c| c.menu_open_with = !c.menu_open_with),
-                        self.toggle_setting(cx, "s-mmed", "Media apps", "MediaInfo, VLC, mpv and extract audio when those programs are installed", cfg.menu_media, |c| c.menu_media = !c.menu_media),
-                        self.toggle_setting(cx, "s-mimg", "Image actions", "Rotate, wallpaper and Gwenview when it is installed", cfg.menu_image, |c| c.menu_image = !c.menu_image),
-                        self.toggle_setting(cx, "s-mhash", "Checksums", "Copy checksums from the menu and show them in Properties", cfg.menu_checksums, |c| c.menu_checksums = !c.menu_checksums),
+                        self.toggle_setting(cx, "s-mdup", "Duplicate", "", cfg.menu_duplicate, |c| c.menu_duplicate = !c.menu_duplicate),
                         self.toggle_setting(cx, "s-mname", "Copy file name", "", cfg.menu_copy_name, |c| c.menu_copy_name = !c.menu_copy_name),
-                        self.toggle_setting(cx, "s-mpath", "Copy location", "", cfg.menu_copy_path, |c| c.menu_copy_path = !c.menu_copy_path),
+                        self.toggle_setting(cx, "s-mpath", "Copy path", "", cfg.menu_copy_path, |c| c.menu_copy_path = !c.menu_copy_path),
                         self.toggle_setting(cx, "s-mterm", "Open terminal here", "On folders and the folder background", cfg.menu_terminal, |c| c.menu_terminal = !c.menu_terminal),
                         self.toggle_setting(cx, "s-medit", "Open in text editor", "Kate, KWrite, VS Code or another editor found on this PC", cfg.menu_editor, |c| c.menu_editor = !c.menu_editor),
-                        self.toggle_setting(cx, "s-mshare", "Send to phone", "Uses KDE Connect when it is installed", cfg.menu_share, |c| c.menu_share = !c.menu_share),
-                        self.toggle_setting(cx, "s-mzip", "Compress and extract", "", cfg.menu_compress, |c| c.menu_compress = !c.menu_compress),
-                        self.toggle_setting(cx, "s-mdel", "Delete permanently", "Menu, Shift+Delete, and the command palette", cfg.menu_delete, |c| c.menu_delete = !c.menu_delete),
-                        self.toggle_setting(cx, "s-mhex", "Hex dump", "Inspect the first bytes of a file", cfg.menu_hex, |c| c.menu_hex = !c.menu_hex),
-                        self.toggle_setting(cx, "s-mdup", "Duplicate", "", cfg.menu_duplicate, |c| c.menu_duplicate = !c.menu_duplicate),
                         self.toggle_setting(cx, "s-mrun", "Run", "AppImages, desktop files, scripts and executables. Off until you turn it on.", cfg.menu_run, |c| c.menu_run = !c.menu_run),
+                        self.toggle_setting(cx, "s-mdel", "Delete permanently", "Menu, Shift+Delete, and the command palette", cfg.menu_delete, |c| c.menu_delete = !c.menu_delete),
+                        self.section_label("Archives"),
+                        self.toggle_setting(cx, "s-mzip", "Compress and extract", "", cfg.menu_compress, |c| c.menu_compress = !c.menu_compress),
                         self.toggle_setting(cx, "s-mmount", "Mount ISO", "Mount disc images from the right-click menu. Off until you turn it on.", cfg.menu_mount, |c| c.menu_mount = !c.menu_mount),
-                        self.toggle_setting(cx, "s-mexec", "Make Executable", "Adds the execute bit. Off until you turn it on.", cfg.menu_exec, |c| c.menu_exec = !c.menu_exec),
+                        self.section_label("Media"),
+                        self.toggle_setting(cx, "s-mmed", "Media apps", "MediaInfo, VLC, mpv and extract audio when those programs are installed", cfg.menu_media, |c| c.menu_media = !c.menu_media),
+                        self.toggle_setting(cx, "s-mimg", "Image actions", "Rotate, wallpaper and Gwenview when it is installed", cfg.menu_image, |c| c.menu_image = !c.menu_image),
+                        self.toggle_setting(cx, "s-mshare", "Send to phone", "Uses KDE Connect when it is installed", cfg.menu_share, |c| c.menu_share = !c.menu_share),
+                        self.toggle_setting(cx, "s-memail", "Send by Email", "Opens the desktop mail composer. Off until you turn it on.", cfg.menu_email, |c| c.menu_email = !c.menu_email),
+                        self.section_label("Advanced"),
+                        self.toggle_setting(cx, "s-mhash", "Checksums", "Copy checksums from the menu and show them in Properties", cfg.menu_checksums, |c| c.menu_checksums = !c.menu_checksums),
+                        self.toggle_setting(cx, "s-mhex", "Hex dump", "Inspect the first bytes of a file", cfg.menu_hex, |c| c.menu_hex = !c.menu_hex),
                         self.toggle_setting(cx, "s-muri", "Copy as URI", "Copy file:/// paths. Off until you turn it on.", cfg.menu_copy_uri, |c| c.menu_copy_uri = !c.menu_copy_uri),
+                        self.toggle_setting(cx, "s-mexec", "Make Executable", "Adds the execute bit. Off until you turn it on.", cfg.menu_exec, |c| c.menu_exec = !c.menu_exec),
                     ],
                     5 => vec![
                         self.section_label("Integrations"),
@@ -2368,13 +2662,7 @@ impl FilesApp {
                                 .cursor_pointer()
                                 .bg(rgb(t.hover))
                                 .child("Reset all")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cfg.shortcuts.clear();
-                                    this.shortcut_edit = None;
-                                    this.cfg.save();
-                                    crate::bind_app_keys(cx, &this.cfg);
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.ask_reset_all_shortcuts(cx))),
                         ));
                         for (i, def) in crate::shortcuts::DEFAULTS.iter().enumerate() {
                             let id = def.id.to_string();
@@ -2492,8 +2780,10 @@ impl FilesApp {
             .child(self.settings_nav(cx, 5, "Integrations", "network-server"))
             .child(self.settings_nav(cx, 6, "Shortcuts", "input-keyboard"));
         let title = Self::settings_page_name(page);
+        let confirm = self.reset_confirm_overlay(cx);
         div()
             .id("settings-page")
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
@@ -2534,14 +2824,16 @@ impl FilesApp {
                             .gap_2()
                             .pt_1()
                             .child(dialog_button(t, "dlg-reset-page", "Reset page", false).on_click(cx.listener(|this, _, _, cx| this.reset_settings_page(cx))))
-                            .child(dialog_button(t, "dlg-reset-all", "Reset all", false).on_click(cx.listener(|this, _, _, cx| this.reset_all_settings(cx))))
+                            .child(dialog_button(t, "dlg-reset-all", "Reset all", false).on_click(cx.listener(|this, _, _, cx| this.ask_reset_all_settings(cx))))
                             .child(div().flex_1().text_xs().text_color(rgb(t.dim)).child("Changes save as you go"))
                             .child(dialog_button(t, "dlg-done", "Done", false).on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_reset = None;
                                 this.dialog = None;
                                 cx.notify();
                             }))),
                     ),
             )
+            .children(confirm)
             .into_any_element()
     }
 

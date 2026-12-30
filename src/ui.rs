@@ -134,14 +134,20 @@ pub(crate) fn text_field(buf: &TextBuf, t: &Theme, scroll: f32, cx: &mut Context
         .child(d.child(after))
 }
 
+fn raster_icon(icon: &Option<Arc<Path>>, size: f32, t: &Theme) -> Option<PathBuf> {
+    let p = icon.as_ref()?;
+    let svg_file = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    let tint = (svg_file && fsops::svg_is_monochrome(p)).then_some(t.text);
+    Some(fsops::display_icon(p, fsops::icon_raster_px(size), tint))
+}
+
+fn icon_img(path: PathBuf, size: f32) -> AnyElement {
+    img(path).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
+}
+
 fn icon_el(icon: &Option<Arc<Path>>, is_dir: bool, size: f32, t: &Theme) -> AnyElement {
-    match icon {
-        Some(p) => {
-            let svg_file = p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
-            let tint = (svg_file && fsops::svg_is_monochrome(p)).then_some(t.text);
-            let shown = fsops::display_icon(p, (size * 2.0).round().max(32.0) as u32, tint);
-            img(shown).w(px(size)).h(px(size)).flex_none().object_fit(ObjectFit::Contain).into_any_element()
-        }
+    match raster_icon(icon, size, t) {
+        Some(shown) => icon_img(shown, size),
         None => div()
             .w(px(size * 0.8))
             .h(px(size * 0.65))
@@ -171,7 +177,8 @@ fn entry_visual(e: &Entry, size: f32, thumbs: bool, t: &Theme) -> AnyElement {
 }
 
 fn preview_photo(path: &Arc<Path>, left: f32, top: f32, w: f32, h: f32, framed: bool) -> AnyElement {
-    let mut photo = img(path.clone())
+    let shown = fsops::display_bitmap(path, fsops::icon_raster_px(w), fsops::icon_raster_px(h));
+    let mut photo = img(shown)
         .absolute()
         .left(px(left))
         .top(px(top))
@@ -185,6 +192,52 @@ fn preview_photo(path: &Arc<Path>, left: f32, top: f32, w: f32, h: f32, framed: 
     photo.into_any_element()
 }
 
+/// Interior of the Fluent folder body, inset from the outline. Fractions of the icon square.
+const FOLDER_BODY_LEFT: f32 = 0.20;
+const FOLDER_BODY_TOP: f32 = 0.36;
+const FOLDER_BODY_RIGHT: f32 = 0.795;
+const FOLDER_BODY_BOTTOM: f32 = 0.735;
+
+#[derive(Clone, Copy, Debug)]
+struct PreviewSlot {
+    left: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+}
+
+/// One cover, two side-by-side pictures, or a 2×2 grid, all inside the folder body.
+fn folder_preview_slots(count: usize, size: f32) -> Vec<PreviewSlot> {
+    let left = size * FOLDER_BODY_LEFT;
+    let top = size * FOLDER_BODY_TOP;
+    let body_w = size * (FOLDER_BODY_RIGHT - FOLDER_BODY_LEFT);
+    let body_h = size * (FOLDER_BODY_BOTTOM - FOLDER_BODY_TOP);
+    let gap = size * 0.02;
+    match count {
+        0 => Vec::new(),
+        1 => vec![PreviewSlot { left, top, w: body_w, h: body_h }],
+        2 => {
+            let cell_w = (body_w - gap) * 0.5;
+            vec![
+                PreviewSlot { left, top, w: cell_w, h: body_h },
+                PreviewSlot { left: left + cell_w + gap, top, w: cell_w, h: body_h },
+            ]
+        }
+        n => {
+            let cell_w = (body_w - gap) * 0.5;
+            let cell_h = (body_h - gap) * 0.5;
+            let mut slots = vec![
+                PreviewSlot { left, top, w: cell_w, h: cell_h },
+                PreviewSlot { left: left + cell_w + gap, top, w: cell_w, h: cell_h },
+                PreviewSlot { left, top: top + cell_h + gap, w: cell_w, h: cell_h },
+                PreviewSlot { left: left + cell_w + gap, top: top + cell_h + gap, w: cell_w, h: cell_h },
+            ];
+            slots.truncate(n.min(4));
+            slots
+        }
+    }
+}
+
 /// Dolphin-style folder previews: one large cover, or a grid of the pictures inside.
 fn folder_preview_el(e: &Entry, size: f32, t: &Theme) -> AnyElement {
     let photos: Vec<Arc<Path>> = if e.folder_previews.is_empty() {
@@ -193,38 +246,22 @@ fn folder_preview_el(e: &Entry, size: f32, t: &Theme) -> AnyElement {
         e.folder_previews.clone()
     };
     let framed = size >= 40.0;
-    let mut stack = div().relative().w(px(size)).h(px(size)).flex_none().child(icon_el(&e.icon, true, size, t));
-    match photos.len() {
-        0 => {}
-        1 => {
-            // One picture fills the folder body; the tab stays visible.
-            stack = stack.child(preview_photo(&photos[0], size * 0.08, size * 0.27, size * 0.84, size * 0.60, framed));
+    let shown = raster_icon(&e.icon, size, t);
+    let hollow = shown.as_ref().is_some_and(|p| fsops::icon_body_is_hollow(p));
+    let icon = match shown {
+        Some(path) => icon_img(path, size),
+        None => icon_el(&e.icon, true, size, t),
+    };
+    let mut stack = div().relative().w(px(size)).h(px(size)).flex_none();
+    if hollow {
+        for (photo, slot) in photos.iter().zip(folder_preview_slots(photos.len(), size)) {
+            stack = stack.child(preview_photo(photo, slot.left, slot.top, slot.w, slot.h, framed));
         }
-        2 => {
-            // Two pictures sit side by side on the folder face, same frame as the 2×2 grid.
-            let cell_w = size * 0.38;
-            let cell_h = size * 0.52;
-            let top = size * 0.30;
-            stack = stack
-                .child(preview_photo(&photos[0], size * 0.10, top, cell_w, cell_h, framed))
-                .child(preview_photo(&photos[1], size * 0.52, top, cell_w, cell_h, framed));
-        }
-        n => {
-            let gap = size * 0.03;
-            let cell_w = size * 0.38;
-            let cell_h = size * 0.27;
-            let origin_x = size * 0.11;
-            let origin_y = size * 0.30;
-            let slots = [
-                (origin_x, origin_y),
-                (origin_x + cell_w + gap, origin_y),
-                (origin_x, origin_y + cell_h + gap),
-                (origin_x + cell_w + gap, origin_y + cell_h + gap),
-            ];
-            for (i, photo) in photos.iter().take(n.min(4)).enumerate() {
-                let (left, top) = slots[i];
-                stack = stack.child(preview_photo(photo, left, top, cell_w, cell_h, framed));
-            }
+        stack = stack.child(icon);
+    } else {
+        stack = stack.child(icon);
+        for (photo, slot) in photos.iter().zip(folder_preview_slots(photos.len(), size)) {
+            stack = stack.child(preview_photo(photo, slot.left, slot.top, slot.w, slot.h, framed));
         }
     }
     stack.overflow_hidden().into_any_element()
@@ -638,6 +675,7 @@ fn register_actions(el: Div, cx: &mut Context<FilesApp>) -> Div {
 
 impl Render for FilesApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fsops::set_icon_scale(window.scale_factor());
         let settings_open = matches!(self.dialog.as_ref(), Some(Dialog::Settings));
         let title = if settings_open {
             "Settings - kfiles Alpha".to_string()
@@ -3462,4 +3500,28 @@ fn usage_bar(t: &Theme, id: (&'static str, usize), used: f32) -> Div {
                 |el, v| el.w(relative(v)),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_preview_slots_stay_inside_the_folder_body() {
+        let size = 128.0;
+        let left = size * FOLDER_BODY_LEFT;
+        let top = size * FOLDER_BODY_TOP;
+        let right = size * FOLDER_BODY_RIGHT;
+        let bottom = size * FOLDER_BODY_BOTTOM;
+        for count in 1..=4 {
+            let slots = folder_preview_slots(count, size);
+            assert_eq!(slots.len(), count.min(4));
+            for slot in slots {
+                assert!(slot.left + 0.01 >= left, "count {count} left {}", slot.left);
+                assert!(slot.top + 0.01 >= top, "count {count} top {}", slot.top);
+                assert!(slot.left + slot.w <= right + 0.01, "count {count} right {}", slot.left + slot.w);
+                assert!(slot.top + slot.h <= bottom + 0.01, "count {count} bottom {}", slot.top + slot.h);
+            }
+        }
+    }
 }

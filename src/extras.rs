@@ -94,6 +94,7 @@ pub fn palette_commands(cfg: &Config) -> Vec<PaletteCommand> {
         c("Undo", "Ctrl+Z", MenuAction::Undo),
         c("Redo", "Ctrl+Shift+Z", MenuAction::Redo),
         c("Select all", "Ctrl+A", MenuAction::SelectAll),
+        c("Invert selection", "", MenuAction::InvertSelection),
         c("Select by name", "", MenuAction::SelectByName),
         c("Show all items", "", MenuAction::FilterType(TypeFilter::All)),
         c("Show folders only", "", MenuAction::FilterType(TypeFilter::Folders)),
