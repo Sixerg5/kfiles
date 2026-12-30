@@ -95,6 +95,7 @@ impl Command {
         self.inner.get_program()
     }
 
+    #[cfg(test)]
     pub fn get_args(&self) -> std::process::CommandArgs<'_> {
         self.inner.get_args()
     }
@@ -203,10 +204,12 @@ fn join_pipe(handle: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
     handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
+#[cfg(test)]
 pub fn run(cmd: &mut StdCommand) -> Result<(), String> {
     run_with(cmd, &RunOpts { timeout: Some(DEFAULT_TIMEOUT), ..Default::default() })
 }
 
+#[cfg(test)]
 pub fn run_with(cmd: &mut StdCommand, opts: &RunOpts) -> Result<(), String> {
     let out = output(cmd, opts)?;
     if out.status.success() {

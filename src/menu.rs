@@ -1660,7 +1660,7 @@ impl FilesApp {
             }
             Dialog::PickDefaultApp { path, apps } => {
                 let path = path.clone();
-                let mime = fsops::mime_of(&path);
+                let mime = fsops::mime_for(&path);
                 let mut list = div().id("pick-default-apps").flex().flex_col().gap_1().max_h(px(320.)).overflow_y_scroll();
                 for (i, app) in apps.iter().cloned().enumerate() {
                     let path = path.clone();
@@ -1889,46 +1889,6 @@ impl FilesApp {
                             .child(btn("mr-both", "Keep both", false, Conflict::KeepBoth, cx))
                             .child(btn("mr-newer", "Replace if newer", false, Conflict::Newer, cx))
                             .child(btn("mr-replace", "Replace", true, Conflict::Replace, cx)),
-                    )
-            }
-            Dialog::Conflict { items, dest, cut, names } => {
-                let n = names.len();
-                let cut = *cut;
-                let mut shown = names.iter().take(4).map(|n| fsops::elide_middle(n, 36)).collect::<Vec<_>>().join(", ");
-                if n > 4 {
-                    shown.push_str(&format!(" and {} more", n - 4));
-                }
-                let dest_name = dest.file_name().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-                let btn = |id: &'static str, label: &'static str, danger: bool, policy: Conflict, cx: &mut Context<Self>| {
-                    let (i, d) = (items.clone(), dest.clone());
-                    dialog_button(t, id, label, danger).on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_transfer(i.clone(), d.clone(), cut, policy, cx)
-                    }))
-                };
-                let replace = btn("cf-replace", "Replace", true, Conflict::Replace, cx);
-                let both = btn("cf-both", "Keep both", false, Conflict::KeepBoth, cx);
-                let skip = btn("cf-skip", "Skip", false, Conflict::Skip, cx);
-                let exist_msg = if n == 1 {
-                    format!("{} already exists in \"{dest_name}\"", names.first().map(|s| format!("\"{s}\"")).unwrap_or_else(|| "1 file".into()))
-                } else {
-                    format!("{n} files already exist in \"{dest_name}\"")
-                };
-                card.child(div().text_lg().child(exist_msg))
-                    .child(div().text_color(rgb(t.dim)).child(shown))
-                    .child(div().text_color(rgb(t.dim)).text_xs().child("Replace overwrites (folders are merged). Keep both renames the new copies."))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(dialog_button(t, "cf-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog = None;
-                                cx.notify();
-                            })))
-                            .child(skip)
-                            .child(both)
-                            .child(replace),
                     )
             }
             Dialog::Info { title, rows, body } => {

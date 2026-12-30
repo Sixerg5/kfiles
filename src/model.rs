@@ -847,7 +847,6 @@ pub enum Dialog {
     ConfirmTrash(Vec<PathBuf>),
     ConfirmClose,
     ConfirmQuitTransfer,
-    Conflict { items: Vec<PathBuf>, dest: PathBuf, cut: bool, names: Vec<String> },
     MergeReview { items: Vec<PathBuf>, dest: PathBuf, cut: bool, rows: Vec<crate::fsops::MergeRow> },
     JournalRecover { path: PathBuf, summary: String },
     UpdateArchive { archive: PathBuf, member: PathBuf, cache: PathBuf },

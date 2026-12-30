@@ -31,7 +31,7 @@ pub(crate) fn guessed_mime(path: &Path) -> String {
 /// MIME type the desktop uses to open this file. `mime_guess` often disagrees
 /// (`video/x-matroska` vs `video/matroska`), and a default saved under the wrong
 /// name never takes effect.
-pub(crate) fn mime_for(path: &Path) -> String {
+pub fn mime_for(path: &Path) -> String {
     if path.is_dir() {
         return "inode/directory".into();
     }

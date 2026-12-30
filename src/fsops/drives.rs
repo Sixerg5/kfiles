@@ -32,7 +32,6 @@ pub struct BlockDev {
     pub rm: bool,
     pub hotplug: bool,
     pub kind: String,
-    pub model: String,
     pub pkname: String,
 }
 
@@ -80,7 +79,6 @@ pub fn parse_lsblk(text: &str) -> Vec<BlockDev> {
             rm: get("RM") == "1",
             hotplug: get("HOTPLUG") == "1",
             kind: get("TYPE"),
-            model: get("MODEL").trim().to_string(),
             pkname: get("PKNAME"),
         });
     }

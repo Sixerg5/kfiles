@@ -57,6 +57,7 @@ impl FsWatch {
     }
 
     /// Makes the watched set exactly `want` (non-recursive).
+    #[cfg(test)]
     pub fn set_paths(&mut self, want: HashSet<PathBuf>) {
         self.set_watches(want.into_iter().map(|p| (p, false)).collect());
     }

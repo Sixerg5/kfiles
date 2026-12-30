@@ -57,8 +57,6 @@ pub struct FilesApp {
     pub ta_time: Option<Instant>,
     /// Horizontal scroll of the active text field, in pixels.
     pub edit_scroll: f32,
-    /// Painted bounds of the active text field: left, width.
-    pub edit_field: Option<(f32, f32)>,
     pub edit_drag: bool,
     pub expanded: HashSet<PathBuf>,
     pub folder_children: HashMap<PathBuf, Vec<(SharedString, PathBuf)>>,
@@ -219,7 +217,6 @@ impl FilesApp {
             ta_buf: String::new(),
             ta_time: None,
             edit_scroll: 0.0,
-            edit_field: None,
             edit_drag: false,
             expanded: HashSet::new(),
             folder_children: HashMap::new(),
@@ -1772,8 +1769,8 @@ impl FilesApp {
             cx.notify();
             return;
         };
-        let mime = fsops::mime_of(&path);
-        if files.iter().any(|p| fsops::mime_of(p) != mime) {
+        let mime = fsops::mime_for(&path);
+        if files.iter().any(|p| fsops::mime_for(p) != mime) {
             self.say("Select files of one type to set a default app");
             cx.notify();
             return;
@@ -1790,7 +1787,7 @@ impl FilesApp {
 
     pub fn apply_default_app(&mut self, path: PathBuf, app: fsops::AppInfo, cx: &mut Context<Self>) {
         match fsops::set_default_app(&path, &app.id) {
-            Ok(()) => self.say(format!("{} is now the default for {}", app.name, fsops::mime_of(&path))),
+            Ok(()) => self.say(format!("{} is now the default for {}", app.name, fsops::mime_for(&path))),
             Err(e) => self.say(e),
         }
         cx.notify();
@@ -2953,10 +2950,6 @@ impl FilesApp {
                 let paths = paths.clone();
                 self.trash_paths(paths, cx);
             }
-            Some(Dialog::Conflict { items, dest, cut, .. }) => {
-                let (items, dest, cut) = (items.clone(), dest.clone(), *cut);
-                self.start_transfer(items, dest, cut, Conflict::KeepBoth, cx);
-            }
             Some(Dialog::MergeReview { items, dest, cut, .. }) => {
                 let (items, dest, cut) = (items.clone(), dest.clone(), *cut);
                 self.start_transfer(items, dest, cut, Conflict::KeepBoth, cx);
@@ -3001,7 +2994,6 @@ impl FilesApp {
                         | Dialog::ConfirmTrash(_)
                         | Dialog::BulkRename { .. }
                         | Dialog::SelectPattern { .. }
-                        | Dialog::Conflict { .. }
                         | Dialog::MergeReview { .. }
                         | Dialog::PickFolder { .. }
                         | Dialog::RestoreTo { .. }
