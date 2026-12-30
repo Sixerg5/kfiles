@@ -1290,6 +1290,13 @@ impl Config {
         Self::parse(&raw)
     }
 
+    /// True when `raw` contains at least one kfiles settings key.
+    pub fn is_settings(raw: &str) -> bool {
+        raw.lines().any(|line| {
+            line.split_once('=').is_some_and(|(key, _)| settings_key(key))
+        })
+    }
+
     /// Parse a saved config file. Missing keys keep the current defaults.
     pub fn parse(raw: &str) -> Self {
         let mut cfg = Self::defaults();
@@ -1534,7 +1541,33 @@ impl Config {
         }
         cfg
     }
+}
 
+fn settings_key(key: &str) -> bool {
+    matches!(
+        key,
+        "view" | "hidden" | "preview" | "asc" | "folders_first" | "hidden_last" | "sort" | "single_click"
+            | "thumbnails" | "grid_icon" | "list_icon" | "confirm_delete" | "confirm_trash" | "startup_last"
+            | "startup" | "last_path" | "status_bar" | "folders_panel" | "tags" | "animations" | "anim_speed"
+            | "transparency" | "backdrop" | "opacity" | "content_opacity" | "menu_opacity" | "folder_sizes"
+            | "group" | "sync_views" | "show_extensions" | "relative_dates" | "density" | "browse_archives"
+            | "checkboxes" | "git_status" | "show_recent" | "show_quick" | "menu_open_with" | "open_with_back"
+            | "menu_media" | "menu_image" | "menu_checksums" | "menu_copy_name" | "menu_copy_path"
+            | "menu_terminal" | "menu_editor" | "menu_share" | "menu_compress" | "menu_delete" | "menu_hex"
+            | "folder_view" | "theme" | "pins" | "pin" | "restore_session" | "show_network"
+            | "default_file_manager" | "menu_duplicate" | "menu_run" | "menu_mount" | "menu_exec"
+            | "menu_copy_uri" | "menu_email" | "copy_path_on" | "folder_previews" | "folder_counts"
+            | "dblclick_up" | "confirm_close_tabs" | "remember_window" | "show_places" | "show_devices"
+            | "show_trash" | "search_everywhere_default" | "show_command_bar" | "hide_single_tab"
+            | "address_breadcrumbs" | "sidebar_width" | "status_counts" | "status_selection" | "status_free"
+            | "grid_sizes" | "ui_text" | "confirm_replace" | "verify_copy" | "shortcut" | "middle_click_tab"
+            | "preferred_terminal" | "preferred_editor" | "win_x" | "win_y" | "win_w" | "win_h" | "props_w"
+            | "props_h" | "col_size" | "col_date" | "col_kind" | "recent_dir" | "net" | "custom_tag"
+            | "sactive" | "stab"
+    )
+}
+
+impl Config {
     /// Everyday context-menu items. Advanced tools stay off.
     pub fn apply_simple_menu(&mut self) {
         self.menu_open_with = true;
@@ -1896,6 +1929,10 @@ mod tests {
         assert!(!kept.menu_copy_path);
         assert!(kept.menu_email);
         assert_eq!(kept.shortcuts.get("copy").map(String::as_str), Some("ctrl-c"));
+        assert!(Config::is_settings(&kept.encode()));
+        assert!(Config::is_settings("view=list\n"));
+        assert!(!Config::is_settings("hello world\nfoo=bar\n"));
+        assert!(!Config::is_settings(""));
         let round = Config::parse(&kept.encode());
         assert!(!round.menu_copy_path);
         assert!(round.menu_email);

@@ -2171,8 +2171,7 @@ impl FilesApp {
                             .gap_2()
                             .flex_wrap()
                             .child(dialog_button(t, "mr-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog = None;
-                                cx.notify();
+                                this.cancel_merge_review(cx);
                             })))
                             .child(btn("mr-skip", "Skip", false, Conflict::Skip, cx))
                             .child(btn("mr-both", "Keep both", false, Conflict::KeepBoth, cx))

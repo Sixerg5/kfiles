@@ -13,8 +13,42 @@ pub enum Undo {
     CopiedOverBack { created: Vec<PathBuf>, displaced: Vec<Displaced>, trashed: Vec<Displaced> },
     Created(PathBuf),
     CreatedBack { path: PathBuf, trashed: Displaced },
+    CreatedMany(Vec<PathBuf>),
+    CreatedManyBack { paths: Vec<PathBuf>, trashed: Vec<Displaced> },
+    /// New folder plus the items moved into it, undone as one step.
+    NewFolderMoves { folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)> },
     Trashed(Vec<PathBuf>),
     Renames(Vec<(PathBuf, PathBuf)>),
+}
+
+pub fn created_links_undo(created: Vec<PathBuf>) -> Undo {
+    if created.len() == 1 {
+        Undo::Created(created.into_iter().next().unwrap())
+    } else {
+        Undo::CreatedMany(created)
+    }
+}
+
+pub fn folder_with_selection_undo(folder: PathBuf, pairs: Vec<(PathBuf, PathBuf)>) -> Undo {
+    if pairs.is_empty() {
+        Undo::Created(folder)
+    } else {
+        Undo::NewFolderMoves { folder, pairs }
+    }
+}
+
+fn undo_created_many(paths: &[PathBuf]) -> Result<Vec<Displaced>, String> {
+    let mut trashed = Vec::new();
+    let mut index = TrashIndex::snapshot();
+    for path in paths.iter().rev() {
+        if let Some(entry) = trash_recording(path, &mut index)? {
+            trashed.push(entry);
+        }
+    }
+    if trashed.is_empty() {
+        return Err("Couldn't find the created items".into());
+    }
+    Ok(trashed)
 }
 
 fn undo_rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -138,6 +172,24 @@ pub fn perform_redo(u: Undo) -> Result<(Undo, String), String> {
             restore_one(&trashed)?;
             Ok((Undo::Created(path), "Redid create".into()))
         }
+        Undo::CreatedMany(paths) => {
+            restore_from_trash(&paths)?;
+            Ok((Undo::CreatedMany(paths), "Redid create".into()))
+        }
+        Undo::CreatedManyBack { paths, trashed } => {
+            restore_recorded(&trashed)?;
+            Ok((Undo::CreatedMany(paths), "Redid create".into()))
+        }
+        Undo::NewFolderMoves { folder, pairs } => {
+            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            for (src, dst) in &pairs {
+                if path_present(dst) {
+                    return Err(format!("\"{}\" already exists", dst.display()));
+                }
+                move_path(src, dst).map_err(|e| e.to_string())?;
+            }
+            Ok((Undo::NewFolderMoves { folder, pairs }, "Redid move".into()))
+        }
         Undo::Trashed(paths) => {
             for p in &paths {
                 if path_present(p) {
@@ -222,6 +274,23 @@ pub fn perform_undo(u: Undo) -> Result<(Undo, String), String> {
             let mut index = TrashIndex::snapshot();
             let trashed = trash_recording(&path, &mut index)?.unwrap_or(trashed);
             Ok((Undo::CreatedBack { path, trashed }, "Undid create".into()))
+        }
+        Undo::CreatedMany(paths) => {
+            let trashed = undo_created_many(&paths)?;
+            Ok((Undo::CreatedManyBack { paths, trashed }, "Undid create".into()))
+        }
+        Undo::CreatedManyBack { paths, trashed } => {
+            let trashed_now = undo_created_many(&paths)?;
+            let trashed = if trashed_now.is_empty() { trashed } else { trashed_now };
+            Ok((Undo::CreatedManyBack { paths, trashed }, "Undid create".into()))
+        }
+        Undo::NewFolderMoves { folder, pairs } => {
+            undo_move(&pairs, &[])?;
+            if path_present(&folder) {
+                let mut index = TrashIndex::snapshot();
+                trash_recording(&folder, &mut index)?;
+            }
+            Ok((Undo::NewFolderMoves { folder, pairs }, "Undid move".into()))
         }
         Undo::Trashed(paths) => {
             restore_from_trash(&paths)?;

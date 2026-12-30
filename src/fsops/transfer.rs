@@ -146,6 +146,44 @@ impl OpProgress {
     }
 }
 
+fn journal_io(err: String) -> io::Error {
+    io::Error::other(err)
+}
+
+fn journal_created(prog: &OpProgress, path: &Path) -> io::Result<()> {
+    let mut slot = prog.journal.lock().map_err(|_| io::Error::other("journal lock"))?;
+    if let Some(journal) = slot.as_mut() {
+        journal.note_created(path).map_err(journal_io)?;
+    }
+    Ok(())
+}
+
+fn journal_moved(prog: &OpProgress, src: &Path, dst: &Path) -> io::Result<()> {
+    let mut slot = prog.journal.lock().map_err(|_| io::Error::other("journal lock"))?;
+    if let Some(journal) = slot.as_mut() {
+        journal.note_moved(src, dst).map_err(journal_io)?;
+    }
+    Ok(())
+}
+
+fn journal_displaced(prog: &OpProgress, items: &[Displaced]) -> io::Result<()> {
+    let pairs = displaced_locations(items);
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut slot = prog.journal.lock().map_err(|_| io::Error::other("journal lock"))?;
+    if let Some(journal) = slot.as_mut() {
+        journal.note_displaced(&pairs).map_err(journal_io)?;
+    }
+    Ok(())
+}
+
+fn displace_and_journal(path: &Path, displaced: &mut Vec<Displaced>, index: &mut TrashIndex, prog: &OpProgress) -> io::Result<()> {
+    let before = displaced.len();
+    displace_existing(path, displaced, index)?;
+    journal_displaced(prog, &displaced[before..])
+}
+
 fn format_eta(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s left")
@@ -352,11 +390,12 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
     let replace = matches!(child_policy(policy, src, dst), Some(Conflict::Replace));
     if meta.file_type().is_symlink() {
         if replace && dst_existed {
-            displace_existing(dst, displaced, index)?;
+            displace_and_journal(dst, displaced, index, prog)?;
         }
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         if !dst_existed {
             created.push(dst.to_path_buf());
+            journal_created(prog, dst)?;
         }
         return Ok(());
     }
@@ -369,13 +408,16 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
             Ok(m) if m.is_dir() => {} // merge into the existing folder
             Ok(_) => {
                 if replace {
-                    displace_existing(dst, displaced, index)?;
+                    displace_and_journal(dst, displaced, index, prog)?;
                 } else {
                     remove_all(dst)?;
                 }
                 fs::create_dir(dst)?;
             }
             Err(_) => fs::create_dir(dst)?,
+        }
+        if !merging {
+            journal_created(prog, dst)?;
         }
         for e in fs::read_dir(src)? {
             let e = e?;
@@ -392,11 +434,12 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
         return Ok(());
     }
     if replace && dst_existed {
-        displace_existing(dst, displaced, index)?;
+        displace_and_journal(dst, displaced, index, prog)?;
     }
     copy_file_chunked(src, dst, prog)?;
     if !dst_existed {
         created.push(dst.to_path_buf());
+        journal_created(prog, dst)?;
     }
     Ok(())
 }
@@ -429,7 +472,7 @@ fn merge_move_dir(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, d
         if path_present(&child_dst) {
             match child_policy(policy, &child_src, &child_dst) {
                 None => continue,
-                Some(Conflict::Replace) => displace_existing(&child_dst, displaced, index)?,
+                Some(Conflict::Replace) => displace_and_journal(&child_dst, displaced, index, prog)?,
                 Some(_) => {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
                 }
@@ -437,6 +480,10 @@ fn merge_move_dir(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, d
         }
         let mut created = Vec::new();
         move_one(&child_src, &child_dst, prog, displaced, &mut created, index)?;
+        journal_moved(prog, &child_src, &child_dst)?;
+        for path in &created {
+            journal_created(prog, path)?;
+        }
         moved.push((child_src, child_dst));
     }
     if fs::read_dir(src)?.next().is_none() {
@@ -458,7 +505,7 @@ pub(crate) fn move_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgr
     let replace = matches!(child_policy(policy, src, dst), Some(Conflict::Replace));
     // Move the old file aside before rename, which would otherwise overwrite it with no undo.
     if replace && dst_exists {
-        displace_existing(dst, displaced, index)?;
+        displace_and_journal(dst, displaced, index, prog)?;
         dst_exists = false;
     }
     let mut created = Vec::new();
@@ -467,6 +514,10 @@ pub(crate) fn move_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgr
         remove_all(src)?;
     } else {
         move_one(src, dst, prog, displaced, &mut created, index)?;
+    }
+    journal_moved(prog, src, dst)?;
+    for path in &created {
+        journal_created(prog, path)?;
     }
     moved.push((src.to_path_buf(), dst.to_path_buf()));
     Ok(())

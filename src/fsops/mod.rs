@@ -2683,6 +2683,90 @@ Bit depth                                : 32 bits
         eprintln!("trash bench existing=5000 files=100 displace_ms={displace_ms:.1} clear_ms={clear_ms:.1} record_ms={record_ms:.1}");
         let _ = fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn folder_copy_journals_each_inner_file_as_it_finishes() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmpdir("journal-inner");
+        let cache = d.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let old_cache = std::env::var_os("XDG_CACHE_HOME");
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &cache) };
+
+        let src = d.join("pack");
+        let dest = d.join("out");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(src.join("a.bin"), vec![1u8; 16 * 1024 * 1024]).unwrap();
+        fs::write(src.join("b.bin"), vec![2u8; 16 * 1024 * 1024]).unwrap();
+
+        let journal = crate::journal::Journal::start(&[src.clone()], &dest, false, Conflict::KeepBoth, false).unwrap();
+        let path = journal.path.clone();
+        let prog = std::sync::Arc::new(OpProgress::default());
+        *prog.journal.lock().unwrap() = Some(journal);
+        let worker = {
+            let prog = prog.clone();
+            let src = src.clone();
+            let dest = dest.clone();
+            std::thread::spawn(move || transfer_with(&[src], &dest, false, Conflict::KeepBoth, &prog))
+        };
+        let packed = dest.join("pack");
+        let first_done = packed.join("a.bin");
+        let second_done = packed.join("b.bin");
+        let started = Instant::now();
+        while !first_done.is_file() && !second_done.is_file() && started.elapsed() < std::time::Duration::from_secs(8) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        prog.cancel.store(true, AtomicOrdering::Relaxed);
+        let _ = worker.join().unwrap();
+
+        let loaded = crate::journal::Journal::load(&path).unwrap();
+        assert!(
+            loaded.created.iter().any(|p| p.starts_with(&packed) && p != &packed),
+            "inner files must be journaled before the folder finishes: {:?}",
+            loaded.created
+        );
+        assert!(
+            !loaded.remaining().is_empty(),
+            "the folder should still be unfinished after cancelling mid-copy"
+        );
+
+        match old_cache {
+            Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_folder_with_selection_and_links_undo_in_one_step() {
+        let d = tmpdir("one-undo");
+        let a = d.join("a.txt");
+        let b = d.join("b.txt");
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+
+        let link_a = link_here(&a, &d).unwrap();
+        let link_b = link_here(&b, &d).unwrap();
+        let undo = created_links_undo(vec![link_a.clone(), link_b.clone()]);
+        assert!(matches!(undo, Undo::CreatedMany(_)));
+        perform_undo(undo).unwrap();
+        assert!(!link_a.exists() && !link_b.exists());
+        assert!(a.exists() && b.exists());
+
+        let folder = d.join("New folder");
+        fs::create_dir(&folder).unwrap();
+        let moved_a = folder.join("a.txt");
+        let moved_b = folder.join("b.txt");
+        fs::rename(&a, &moved_a).unwrap();
+        fs::rename(&b, &moved_b).unwrap();
+        let undo = folder_with_selection_undo(folder.clone(), vec![(a.clone(), moved_a), (b.clone(), moved_b)]);
+        assert!(matches!(undo, Undo::NewFolderMoves { .. }));
+        perform_undo(undo).unwrap();
+        assert!(a.exists() && b.exists());
+        assert!(!folder.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
 }
 
 

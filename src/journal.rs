@@ -12,6 +12,7 @@ use crate::fsops::{self, Conflict};
 #[derive(Clone, Debug)]
 pub struct Journal {
     pub path: PathBuf,
+    pub pid: u32,
     pub cut: bool,
     pub dest: PathBuf,
     pub policy: Conflict,
@@ -22,6 +23,10 @@ pub struct Journal {
     pub created: Vec<PathBuf>,
     pub displaced: Vec<(PathBuf, PathBuf)>,
     pub finished: bool,
+}
+
+fn owner_alive(pid: u32) -> bool {
+    pid != 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn journal_dir() -> PathBuf {
@@ -83,6 +88,7 @@ impl Journal {
         );
         let journal = Self {
             path: dir.join(format!("{id}.journal")),
+            pid: std::process::id(),
             cut,
             dest: dest.to_path_buf(),
             policy,
@@ -100,9 +106,58 @@ impl Journal {
 
     pub fn record_item(&mut self, src: &Path, dst: &Path, moved: &[(PathBuf, PathBuf)], created: &[PathBuf], displaced: &[(PathBuf, PathBuf)]) -> Result<(), String> {
         self.done.push((src.to_path_buf(), dst.to_path_buf()));
-        self.moved.extend(moved.iter().cloned());
-        self.created.extend(created.iter().cloned());
-        self.displaced.extend(displaced.iter().cloned());
+        for pair in moved {
+            if !self.moved.iter().any(|have| have == pair) {
+                self.moved.push(pair.clone());
+            }
+        }
+        for path in created {
+            if !self.created.iter().any(|have| have == path) {
+                self.created.push(path.clone());
+            }
+        }
+        for pair in displaced {
+            if !self.displaced.iter().any(|have| have == pair) {
+                self.displaced.push(pair.clone());
+            }
+        }
+        self.rewrite()
+    }
+
+    pub fn note_created(&mut self, path: &Path) -> Result<(), String> {
+        if !self.created.iter().any(|have| have == path) {
+            self.created.push(path.to_path_buf());
+            self.rewrite()?;
+        }
+        Ok(())
+    }
+
+    pub fn note_moved(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
+        let pair = (src.to_path_buf(), dst.to_path_buf());
+        if !self.moved.iter().any(|have| have == &pair) {
+            self.moved.push(pair);
+            self.rewrite()?;
+        }
+        Ok(())
+    }
+
+    pub fn note_displaced(&mut self, pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+        let mut changed = false;
+        for pair in pairs {
+            if !self.displaced.iter().any(|have| have == pair) {
+                self.displaced.push(pair.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.rewrite()?;
+        }
+        Ok(())
+    }
+
+    /// Take ownership so a resume in this process is not offered as a crash.
+    pub fn claim(&mut self) -> Result<(), String> {
+        self.pid = std::process::id();
         self.rewrite()
     }
 
@@ -122,6 +177,7 @@ impl Journal {
         body.push_str(&format!("policy={}\n", policy_name(self.policy)));
         body.push_str(&format!("verify={}\n", self.verify as u8));
         body.push_str(&format!("status={}\n", if self.finished { "done" } else { "running" }));
+        body.push_str(&format!("pid={}\n", self.pid));
         for item in &self.items {
             body.push_str(&format!("item={}\n", enc(item)));
         }
@@ -150,6 +206,7 @@ impl Journal {
         let raw = fs::read_to_string(path).ok()?;
         let mut journal = Self {
             path: path.to_path_buf(),
+            pid: 0,
             cut: false,
             dest: PathBuf::new(),
             policy: Conflict::KeepBoth,
@@ -169,6 +226,7 @@ impl Journal {
                 "policy" => journal.policy = parse_policy(value),
                 "verify" => journal.verify = value == "1",
                 "status" => journal.finished = value == "done",
+                "pid" => journal.pid = value.parse().unwrap_or(0),
                 "item" => journal.items.push(dec(value)),
                 "done" => {
                     if let Some((src, dst)) = value.split_once('\t') {
@@ -236,7 +294,7 @@ pub fn unfinished() -> Vec<Journal> {
             continue;
         }
         if let Some(journal) = Journal::load(&path) {
-            if !journal.finished {
+            if !journal.finished && !owner_alive(journal.pid) {
                 out.push(journal);
             }
         }
@@ -260,6 +318,7 @@ mod tests {
         let dst = dir.join("b.txt");
         let mut journal = Journal {
             path: dir.join("t.journal"),
+            pid: 0,
             cut: true,
             dest: dir.clone(),
             policy: Conflict::Replace,
@@ -277,5 +336,80 @@ mod tests {
         assert_eq!(loaded.done, vec![(src, dst)]);
         assert!(loaded.remaining().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn unused_pid() -> u32 {
+        for pid in (800_000..900_000).rev() {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return pid;
+            }
+        }
+        899_999
+    }
+
+    fn with_cache_home(name: &str, body: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("kfiles-journal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = std::env::var_os("XDG_CACHE_HOME");
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &dir) };
+        body(&dir);
+        match old {
+            Some(v) => unsafe { std::env::set_var("XDG_CACHE_HOME", v) },
+            None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn running_journal_is_not_offered_for_recovery() {
+        with_cache_home("running", |dir| {
+            let src = dir.join("a.txt");
+            fs::write(&src, "one").unwrap();
+            let live = Journal::start(&[src.clone()], dir, false, Conflict::KeepBoth, false).unwrap();
+            assert!(
+                unfinished().iter().all(|journal| journal.path != live.path),
+                "a journal owned by this process must not be offered"
+            );
+
+            let mut other = Journal::start(&[src], dir, false, Conflict::KeepBoth, false).unwrap();
+            other.pid = unused_pid();
+            other.rewrite().unwrap();
+            assert!(
+                unfinished().iter().any(|journal| journal.path == other.path),
+                "a journal whose owner has exited should be recoverable"
+            );
+        });
+    }
+
+    #[test]
+    fn resume_keeps_the_earlier_record_so_rollback_still_works() {
+        with_cache_home("resume", |dir| {
+            let src_dir = dir.join("src");
+            let dest = dir.join("dest");
+            fs::create_dir_all(&src_dir).unwrap();
+            fs::create_dir_all(&dest).unwrap();
+            let first = src_dir.join("one.txt");
+            let second = src_dir.join("two.txt");
+            fs::write(&first, "one").unwrap();
+            fs::write(&second, "two").unwrap();
+            let mut journal = Journal::start(&[first.clone(), second.clone()], &dest, false, Conflict::KeepBoth, false).unwrap();
+            let copied = dest.join("one.txt");
+            fs::copy(&first, &copied).unwrap();
+            journal.record_item(&first, &copied, &[], &[copied.clone()], &[]).unwrap();
+            let path = journal.path.clone();
+
+            let mut loaded = Journal::load(&path).unwrap();
+            loaded.claim().unwrap();
+            assert!(path.is_file(), "resume must keep the earlier journal");
+            assert_eq!(loaded.created, vec![copied.clone()]);
+            assert_eq!(loaded.remaining(), vec![second.clone()]);
+
+            let copied_two = dest.join("two.txt");
+            fs::copy(&second, &copied_two).unwrap();
+            loaded.record_item(&second, &copied_two, &[], &[copied_two.clone()], &[]).unwrap();
+            loaded.rollback().unwrap();
+            assert!(!copied.exists() && !copied_two.exists(), "rollback must undo files from before and after resume");
+        });
     }
 }

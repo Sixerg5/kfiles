@@ -111,6 +111,8 @@ pub struct FilesApp {
     /// Settings stay open while this asks before a full reset.
     pub confirm_reset: Option<ResetAsk>,
     pub archive_opens: Vec<(PathBuf, PathBuf, PathBuf, std::time::SystemTime)>,
+    /// Folder created by "New folder with selection", undone together with the move.
+    pending_new_folder: Option<PathBuf>,
     /// Focused dialog button. `usize::MAX` means the default (usually the last) button.
     pub dialog_btn: usize,
     pub dialog_btn_count: Cell<usize>,
@@ -270,6 +272,7 @@ impl FilesApp {
             settings_transparency_open: true,
             confirm_reset: None,
             archive_opens: Vec::new(),
+            pending_new_folder: None,
             dialog_btn: usize::MAX,
             dialog_btn_count: Cell::new(0),
             dialog_btn_draw: Cell::new(0),
@@ -977,6 +980,19 @@ impl FilesApp {
     fn push_undo(&mut self, action: Undo) {
         self.redo.clear();
         self.undo.push(action);
+    }
+
+    fn finish_pending_folder(&mut self, moved: bool) {
+        let Some(folder) = self.pending_new_folder.take() else { return };
+        if !moved {
+            self.push_undo(Undo::Created(folder));
+        }
+    }
+
+    pub fn cancel_merge_review(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        self.finish_pending_folder(false);
+        cx.notify();
     }
 
     fn remember_dir(&mut self, path: &Path) {
@@ -2078,22 +2094,34 @@ impl FilesApp {
     pub fn export_settings(&mut self, cx: &mut Context<Self>) {
         let text = self.cfg.encode();
         match pick_save_path("kfiles-settings.conf") {
-            Some(path) => match fs::write(&path, text) {
+            PickPath::Path(path) => match fs::write(&path, text) {
                 Ok(()) => self.say(format!("Exported settings to {}", path.display())),
                 Err(e) => self.say(format!("Couldn't export settings: {e}")),
             },
-            None => self.say("Export cancelled"),
+            PickPath::Cancelled => self.say("Export cancelled"),
+            PickPath::Missing => self.say("Couldn't export settings: install kdialog or zenity"),
         }
         cx.notify();
     }
 
     pub fn import_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = pick_open_path() else {
-            self.say("Import cancelled");
-            cx.notify();
-            return;
+        let path = match pick_open_path() {
+            PickPath::Path(path) => path,
+            PickPath::Cancelled => {
+                self.say("Import cancelled");
+                cx.notify();
+                return;
+            }
+            PickPath::Missing => {
+                self.say("Couldn't import settings: install kdialog or zenity");
+                cx.notify();
+                return;
+            }
         };
         match fs::read_to_string(&path) {
+            Ok(raw) if !Config::is_settings(&raw) => {
+                self.say("That file is not kfiles settings");
+            }
             Ok(raw) => {
                 let win = (self.cfg.win_x, self.cfg.win_y, self.cfg.win_w, self.cfg.win_h);
                 self.cfg = Config::parse(&raw);
@@ -2170,6 +2198,18 @@ impl FilesApp {
     }
 
     pub fn start_transfer(&mut self, items: Vec<PathBuf>, dest: PathBuf, cut: bool, policy: Conflict, cx: &mut Context<Self>) {
+        self.start_transfer_journal(items, dest, cut, policy, None, cx);
+    }
+
+    fn start_transfer_journal(
+        &mut self,
+        items: Vec<PathBuf>,
+        dest: PathBuf,
+        cut: bool,
+        policy: Conflict,
+        existing: Option<crate::journal::Journal>,
+        cx: &mut Context<Self>,
+    ) {
         self.dialog = None;
         if let Some((need, free)) = fsops::copy_space_shortfall(&items, &dest, cut) {
             self.say(format!(
@@ -2177,6 +2217,7 @@ impl FilesApp {
                 fsops::format_size(need),
                 fsops::format_size(free)
             ));
+            self.finish_pending_folder(false);
             cx.notify();
             return;
         }
@@ -2185,7 +2226,11 @@ impl FilesApp {
         let label = format!("{} {n} item{} to {dest_name}", if cut { "Moving" } else { "Copying" }, plural(n));
         let prog = Arc::new(OpProgress::default());
         prog.verify.store(self.cfg.verify_copy, std::sync::atomic::Ordering::Relaxed);
-        match crate::journal::Journal::start(&items, &dest, cut, policy, self.cfg.verify_copy) {
+        let journal = match existing {
+            Some(journal) => Ok(journal),
+            None => crate::journal::Journal::start(&items, &dest, cut, policy, self.cfg.verify_copy),
+        };
+        match journal {
             Ok(journal) => {
                 if let Ok(mut slot) = prog.journal.lock() {
                     *slot = Some(journal);
@@ -2193,6 +2238,7 @@ impl FilesApp {
             }
             Err(e) => {
                 self.say(e);
+                self.finish_pending_folder(false);
                 cx.notify();
                 return;
             }
@@ -2216,7 +2262,10 @@ impl FilesApp {
             },
             move |this, t, cx| {
                 let created: Vec<PathBuf> = t.pairs.iter().map(|(_, d)| d.clone()).collect();
-                if !t.pairs.is_empty() {
+                if let Some(folder) = this.pending_new_folder.take() {
+                    let moved = if t.moved.is_empty() { t.pairs.clone() } else { t.moved.clone() };
+                    this.push_undo(fsops::folder_with_selection_undo(folder, moved));
+                } else if !t.pairs.is_empty() {
                     this.push_undo(if cut {
                         let moved = if t.moved.is_empty() { t.pairs.clone() } else { t.moved.clone() };
                         if t.displaced.is_empty() {
@@ -2422,8 +2471,21 @@ impl FilesApp {
         };
         let left = journal.remaining();
         self.dialog = None;
-        crate::journal::discard(&journal.path);
-        self.start_transfer(left, journal.dest, journal.cut, journal.policy, cx);
+        let mut journal = journal;
+        if let Err(e) = journal.claim() {
+            self.say(e);
+            cx.notify();
+            return;
+        }
+        if left.is_empty() {
+            if let Err(e) = journal.finish() {
+                self.say(e);
+            }
+            crate::journal::discard(&journal.path);
+            cx.notify();
+            return;
+        }
+        self.start_transfer_journal(left, journal.dest.clone(), journal.cut, journal.policy, Some(journal), cx);
     }
 
     pub fn rollback_journal(&mut self, cx: &mut Context<Self>) {
@@ -2640,7 +2702,7 @@ impl FilesApp {
             cx.notify();
             return;
         }
-        self.push_undo(Undo::Created(path.clone()));
+        self.pending_new_folder = Some(path.clone());
         self.transfer_to(items, path, true, cx);
     }
 
@@ -2666,9 +2728,7 @@ impl FilesApp {
             }
         }
         if !created.is_empty() {
-            for link in &created {
-                self.push_undo(Undo::Created(link.clone()));
-            }
+            self.push_undo(fsops::created_links_undo(created.clone()));
             self.reload_all();
             self.pane_mut().select_paths(&created);
             self.say(format!("Created {} link{}", created.len(), plural(created.len())));
@@ -3190,7 +3250,6 @@ impl FilesApp {
                         | Dialog::ConfirmTrash(_)
                         | Dialog::BulkRename { .. }
                         | Dialog::SelectPattern { .. }
-                        | Dialog::MergeReview { .. }
                         | Dialog::PickFolder { .. }
                         | Dialog::RestoreTo { .. }
                         | Dialog::UpdateArchive { .. }
@@ -3203,6 +3262,10 @@ impl FilesApp {
             self.dialog = None;
             self.edit = None;
             cx.notify();
+            return;
+        }
+        if ix == 0 && matches!(self.dialog.as_ref(), Some(Dialog::MergeReview { .. })) {
+            self.cancel_merge_review(cx);
             return;
         }
         match self.dialog.as_ref() {
@@ -4547,27 +4610,107 @@ fn archive_drop_target(dest: &Path, pane: &crate::model::Pane) -> Option<(PathBu
     None
 }
 
-fn pick_save_path(name: &str) -> Option<PathBuf> {
-    let start = fsops::home_dir().join(name);
-    let out = crate::cmd::Command::new("zenity")
-        .args(["--file-selection", "--save", "--confirm-overwrite", "--title=Export settings", &format!("--filename={}", start.display())])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
+enum PickPath {
+    Path(PathBuf),
+    Cancelled,
+    Missing,
 }
 
-fn pick_open_path() -> Option<PathBuf> {
-    let out = crate::cmd::Command::new("zenity")
-        .args(["--file-selection", "--title=Import settings"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+fn picker_path(output: std::process::Output) -> PickPath {
+    if !output.status.success() {
+        return PickPath::Cancelled;
+    }
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        PickPath::Cancelled
+    } else {
+        PickPath::Path(PathBuf::from(path))
+    }
+}
+
+fn run_picker(bin: &str, args: &[&str]) -> Option<PickPath> {
+    if !fsops::has_tool(bin) {
         return None;
     }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    match crate::cmd::Command::new(bin).args(args.iter().copied()).output() {
+        Ok(output) => Some(picker_path(output)),
+        Err(_) => None,
+    }
+}
+
+fn pick_save_path(name: &str) -> PickPath {
+    let start = fsops::home_dir().join(name);
+    let start_s = start.to_string_lossy();
+    let filename = format!("--filename={}", start.display());
+    if let Some(picked) = run_picker("kdialog", &["--getsavefilename", start_s.as_ref(), "--title", "Export settings"]) {
+        return picked;
+    }
+    if let Some(picked) = run_picker(
+        "zenity",
+        &["--file-selection", "--save", "--confirm-overwrite", "--title=Export settings", filename.as_str()],
+    ) {
+        return picked;
+    }
+    PickPath::Missing
+}
+
+fn pick_open_path() -> PickPath {
+    if let Some(picked) = run_picker("kdialog", &["--getopenfilename", "--title", "Import settings"]) {
+        return picked;
+    }
+    if let Some(picked) = run_picker("zenity", &["--file-selection", "--title=Import settings"]) {
+        return picked;
+    }
+    PickPath::Missing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn with_path(dir: &Path, body: impl FnOnce()) {
+        let old = std::env::var_os("PATH");
+        unsafe { std::env::set_var("PATH", dir) };
+        body();
+        match old {
+            Some(v) => unsafe { std::env::set_var("PATH", v) },
+            None => unsafe { std::env::remove_var("PATH") },
+        }
+    }
+
+    fn write_picker(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    #[test]
+    fn settings_picker_tries_kdialog_then_zenity_and_reports_when_missing() {
+        let dir = std::env::temp_dir().join(format!("kfiles-picker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        with_path(&dir, || {
+            assert!(matches!(pick_open_path(), PickPath::Missing));
+            assert!(matches!(pick_save_path("kfiles-settings.conf"), PickPath::Missing));
+        });
+
+        write_picker(&dir, "kdialog", "#!/bin/sh\necho /tmp/from-kdialog\n");
+        with_path(&dir, || match pick_open_path() {
+            PickPath::Path(path) => assert_eq!(path, PathBuf::from("/tmp/from-kdialog")),
+            other => panic!("expected kdialog path, got {:?}", std::mem::discriminant(&other)),
+        });
+
+        fs::remove_file(dir.join("kdialog")).unwrap();
+        write_picker(&dir, "zenity", "#!/bin/sh\necho /tmp/from-zenity\n");
+        with_path(&dir, || match pick_save_path("kfiles-settings.conf") {
+            PickPath::Path(path) => assert_eq!(path, PathBuf::from("/tmp/from-zenity")),
+            other => panic!("expected zenity path, got {:?}", std::mem::discriminant(&other)),
+        });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
