@@ -304,7 +304,12 @@ impl Render for Tip {
 }
 
 fn tip(label: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    move |_, cx| cx.new(|_| Tip(label.into())).into()
+    tip_text(label)
+}
+
+fn tip_text(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    move |_, cx| cx.new(|_| Tip(label.clone())).into()
 }
 
 fn icon_cmd(t: Theme, alpha: f32, id: &'static str, icon: &str, fallback: &'static str, enabled: bool, active: bool) -> Stateful<Div> {
@@ -1201,7 +1206,7 @@ impl FilesApp {
 
     pub fn render_commandbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let has_sel = !self.pane().selected.is_empty();
+        let has_sel = self.pane().has_visible_selection();
         let can_paste = !self.pane().in_trash() && !self.pane().in_archive() && !fsops::is_home_page(&self.pane().path);
         let can_create = can_paste && self.pane().search.is_none();
         let dual = self.tab().panes.len() > 1;
@@ -1244,11 +1249,11 @@ impl FilesApp {
             .child(create)
             .child(
                 tool_cluster(t, a)
-                    .child(icon_cmd(t, a, "c-cut", "edit-cut", "Cut", has_sel, false).on_click(cx.listener(|this, _, _, cx| this.copy_selection(true, cx))))
-                    .child(icon_cmd(t, a, "c-copy", "edit-copy", "Copy", has_sel, false).on_click(cx.listener(|this, _, _, cx| this.copy_selection(false, cx))))
+                    .child(icon_cmd(t, a, "c-cut", "edit-cut", "Cut", has_sel, false).when(has_sel, |d| d.on_click(cx.listener(|this, _, _, cx| this.copy_selection(true, cx)))))
+                    .child(icon_cmd(t, a, "c-copy", "edit-copy", "Copy", has_sel, false).when(has_sel, |d| d.on_click(cx.listener(|this, _, _, cx| this.copy_selection(false, cx)))))
                     .child(icon_cmd(t, a, "c-paste", "edit-paste", "Paste", can_paste, false).on_click(cx.listener(|this, _, _, cx| this.paste(cx))))
-                    .child(icon_cmd(t, a, "c-rename", "edit-rename", "Rename", has_sel, false).on_click(cx.listener(|this, _, _, cx| this.begin_rename(cx))))
-                    .child(icon_cmd(t, a, "c-delete", "user-trash", "Trash", has_sel, false).on_click(cx.listener(|this, _, _, cx| this.trash_selected(cx)))),
+                    .child(icon_cmd(t, a, "c-rename", "edit-rename", "Rename", has_sel, false).when(has_sel, |d| d.on_click(cx.listener(|this, _, _, cx| this.begin_rename(cx)))))
+                    .child(icon_cmd(t, a, "c-delete", "user-trash", "Trash", has_sel, false).when(has_sel, |d| d.on_click(cx.listener(|this, _, _, cx| this.trash_selected(cx))))),
             )
             .child(
                 tool_cluster(t, a)
@@ -1908,7 +1913,7 @@ impl FilesApp {
             grid_sizes: this.cfg.grid_sizes,
             col_size: this.cfg.col_size as f32,
             col_date: this.cfg.col_date as f32,
-            col_kind: this.cfg.col_kind as f32,
+            col_kind: kind_column_width(this.cfg.col_kind, pane.in_trash()) as f32,
         }
     }
 
@@ -1927,6 +1932,9 @@ impl FilesApp {
                 .cursor_pointer()
                 .text_color(rgb(t.dim))
                 .hover(|s| s.text_color(rgb(t.text)))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .truncate()
                 .child(format!("{label}{}", arrow(this, k)))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_sort(k, cx)))
         };
@@ -1983,7 +1991,7 @@ impl FilesApp {
                 d.child(
                     div()
                         .relative()
-                        .w(px(self.cfg.col_kind as f32))
+                        .w(px(kind_column_width(self.cfg.col_kind, self.pane().in_trash()) as f32))
                         .flex_none()
                         .child(cell("h-kind", if self.pane().in_trash() { "Original Location" } else { "Type" }, SortKey::Kind, self, cx).w_full())
                         .child(col_handle("h-kind-drag", 2, cx)),
@@ -2495,7 +2503,25 @@ fn details_row(ix: usize, e: &Entry, c: &RowCtx, _window: &Window, cx: &mut Cont
         .child(name)
         .child(div().w(px(c.col_size)).flex_none().flex().justify_end().text_color(rgb(t.dim)).child(c.size_text.clone()))
         .when(c.show_date, |d| d.child(div().w(px(c.col_date)).flex_none().text_color(rgb(t.dim)).child(c.date_text.clone())))
-        .when(c.show_kind, |d| d.child(div().w(px(c.col_kind)).flex_none().truncate().text_color(rgb(t.dim)).child(if e.origin.is_empty() { e.kind.clone() } else { e.origin.clone() })))
+        .when(c.show_kind, |d| {
+            if e.origin.is_empty() {
+                d.child(div().w(px(c.col_kind)).flex_none().truncate().text_color(rgb(t.dim)).child(e.kind.clone()))
+            } else {
+                let full = e.origin.clone();
+                let units = ((c.col_kind - 8.0) / 7.2).floor().max(8.0) as usize;
+                let shown = fsops::elide_path(&full, units);
+                d.child(
+                    div()
+                        .id(("origin", c.pane_ix * 1_000_000_000 + ix))
+                        .w(px(c.col_kind))
+                        .flex_none()
+                        .truncate()
+                        .text_color(rgb(t.dim))
+                        .tooltip(tip_text(full))
+                        .child(shown),
+                )
+            }
+        })
         .when(c.show_git, |d| {
             d.child(div().w(px(56.)).flex_none().text_xs().text_color(rgb(t.accent)).child(c.git.clone().unwrap_or_default()))
         });

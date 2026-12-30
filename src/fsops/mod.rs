@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs, io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -614,13 +614,147 @@ pub fn path_present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn displace_existing(path: &Path, displaced: &mut Vec<Displaced>) -> io::Result<()> {
+/// Names of `.trashinfo` files already in Trash. One snapshot covers a whole batch.
+struct TrashIndex {
+    known: HashSet<PathBuf>,
+}
+
+impl TrashIndex {
+    fn snapshot() -> Self {
+        let mut known = HashSet::new();
+        for (info, _) in trash_info_places() {
+            let Ok(entries) = fs::read_dir(&info) else { continue };
+            for entry in entries.flatten() {
+                known.insert(entry.path());
+            }
+        }
+        Self { known }
+    }
+
+    /// The receipt created for `original`, matched by path rather than deletion time.
+    fn take_new(&mut self, original: &Path) -> Option<OsString> {
+        let id = self.probe(original).or_else(|| self.scan_new(original))?;
+        self.known.insert(PathBuf::from(&id));
+        Some(id)
+    }
+
+    fn probe(&self, original: &Path) -> Option<OsString> {
+        let name = original.file_name()?;
+        for (info, base) in trash_info_places() {
+            if !info.is_dir() {
+                continue;
+            }
+            for n in 1.. {
+                let mut info_name = OsString::from(name);
+                if n > 1 {
+                    info_name.push(format!(".{n}"));
+                }
+                info_name.push(".trashinfo");
+                let path = info.join(&info_name);
+                if !path.is_file() {
+                    break;
+                }
+                if self.known.contains(&path) {
+                    continue;
+                }
+                if trashinfo_original(&path, &base).is_some_and(|found| found == original) {
+                    return Some(path.into_os_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_new(&self, original: &Path) -> Option<OsString> {
+        for (info, base) in trash_info_places() {
+            let Ok(entries) = fs::read_dir(&info) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if self.known.contains(&path) {
+                    continue;
+                }
+                if trashinfo_original(&path, &base).is_some_and(|found| found == original) {
+                    return Some(path.into_os_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn current_uid() -> u32 {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else { return 0 };
+    for line in status.lines() {
+        let Some(rest) = line.strip_prefix("Uid:") else { continue };
+        if let Some(uid) = rest.split_whitespace().next() {
+            return uid.parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn unescape_mount(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let digits: String = chars.by_ref().take(3).collect();
+            if let Ok(byte) = u8::from_str_radix(&digits, 8) {
+                out.push(byte as char);
+                continue;
+            }
+            out.push('\\');
+            out.push_str(&digits);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `(info directory, base for a relative Path=)`. Home Trash stores absolute paths.
+fn trash_info_places() -> Vec<(PathBuf, PathBuf)> {
+    let mut places = Vec::new();
+    let home = trash_files_dir().parent().unwrap_or(Path::new("/")).to_path_buf();
+    places.push((home.join("info"), PathBuf::new()));
+    let uid = current_uid();
+    if let Ok(text) = fs::read_to_string("/proc/self/mountinfo") {
+        for line in text.lines() {
+            let Some(mount) = line.split(' ').nth(4) else { continue };
+            let mount = PathBuf::from(unescape_mount(mount));
+            places.push((mount.join(".Trash").join(uid.to_string()).join("info"), mount.clone()));
+            places.push((mount.join(format!(".Trash-{uid}")).join("info"), mount));
+        }
+    }
+    places
+}
+
+fn trashinfo_original(info: &Path, base: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(info).ok()?;
+    for line in text.lines() {
+        let Some(value) = line.trim().strip_prefix("Path=") else { continue };
+        let decoded = PathBuf::from(percent_decode(value.trim()));
+        if decoded.is_absolute() || base.as_os_str().is_empty() {
+            return Some(decoded);
+        }
+        return Some(base.join(decoded));
+    }
+    None
+}
+
+fn trash_paths(path: &Path) -> (PathBuf, PathBuf) {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    (path.to_path_buf(), canonical)
+}
+
+fn displace_existing(path: &Path, displaced: &mut Vec<Displaced>, index: &mut TrashIndex) -> io::Result<()> {
     if !path_present(path) {
         return Ok(());
     }
+    let (original, canonical) = trash_paths(path);
     if trash::delete(path).is_ok() {
-        if let Some(id) = newest_trash_id(path) {
-            displaced.push(Displaced::Trash { original: path.to_path_buf(), id });
+        if let Some(id) = index.take_new(&canonical).or_else(|| index.take_new(&original)) {
+            displaced.push(Displaced::Trash { original, id });
             return Ok(());
         }
     }
@@ -634,20 +768,35 @@ fn displace_existing(path: &Path, displaced: &mut Vec<Displaced>) -> io::Result<
     Ok(())
 }
 
-fn newest_trash_id(path: &Path) -> Option<std::ffi::OsString> {
-    let items = trash::os_limited::list().ok()?;
-    items
-        .into_iter()
-        .filter(|item| item.original_path() == path)
-        .max_by_key(|item| item.time_deleted)
-        .map(|item| item.id)
+fn trash_recording(path: &Path, index: &mut TrashIndex) -> Result<Option<Displaced>, String> {
+    if !path_present(path) {
+        return Ok(None);
+    }
+    let (original, canonical) = trash_paths(path);
+    trash::delete(path).map_err(|e| e.to_string())?;
+    let id = index.take_new(&canonical).or_else(|| index.take_new(&original)).ok_or_else(|| format!("Couldn't record the Trash entry for \"{}\"", path.display()))?;
+    Ok(Some(Displaced::Trash { original, id }))
 }
 
 fn restore_one(item: &Displaced) -> Result<(), String> {
+    let listed = match item {
+        Displaced::Trash { .. } => Some(trash::os_limited::list().map_err(|e| e.to_string())?),
+        Displaced::Aside { .. } => None,
+    };
+    restore_one_from(item, listed.as_deref())
+}
+
+fn restore_one_from(item: &Displaced, listed: Option<&[trash::TrashItem]>) -> Result<(), String> {
     match item {
         Displaced::Trash { original, id } => {
-            let items = trash::os_limited::list().map_err(|e| e.to_string())?;
-            let Some(found) = items.into_iter().find(|item| item.id == *id) else {
+            let owned;
+            let items = if let Some(listed) = listed {
+                listed
+            } else {
+                owned = trash::os_limited::list().map_err(|e| e.to_string())?;
+                &owned
+            };
+            let Some(found) = items.iter().find(|item| item.id == *id).cloned() else {
                 if path_present(original) {
                     return Ok(());
                 }
@@ -668,14 +817,17 @@ fn restore_one(item: &Displaced) -> Result<(), String> {
 }
 
 /// Removes the replacement that currently sits where a displaced file used to be.
-fn clear_replacement(path: &Path) -> Result<(), String> {
+fn clear_replacement(path: &Path, index: &mut TrashIndex) -> Result<Option<Displaced>, String> {
     if !path_present(path) {
-        return Ok(());
+        return Ok(None);
     }
+    let (original, canonical) = trash_paths(path);
     if trash::delete(path).is_ok() {
-        return Ok(());
+        let id = index.take_new(&canonical).or_else(|| index.take_new(&original)).ok_or_else(|| format!("Couldn't record the Trash entry for \"{}\"", path.display()))?;
+        return Ok(Some(Displaced::Trash { original, id }));
     }
-    remove_all(path).map_err(|e| e.to_string())
+    remove_all(path).map_err(|e| e.to_string())?;
+    Ok(None)
 }
 
 /// Original path and the place the replaced file was moved to, for the transfer journal.
@@ -685,9 +837,7 @@ pub fn displaced_locations(items: &[Displaced]) -> Vec<(PathBuf, PathBuf)> {
         .filter_map(|item| match item {
             Displaced::Aside { original, backup } => Some((original.clone(), backup.clone())),
             Displaced::Trash { original, id } => {
-                let items = trash::os_limited::list().ok()?;
-                let found = items.into_iter().find(|entry| entry.id == *id)?;
-                trash_payload_path(&found).map(|payload| (original.clone(), payload))
+                trash_payload_path_from_id(id).map(|payload| (original.clone(), payload))
             }
         })
         .collect()
@@ -695,14 +845,14 @@ pub fn displaced_locations(items: &[Displaced]) -> Vec<(PathBuf, PathBuf)> {
 
 /// Puts journal-recorded replacements back after the copies that replaced them are gone.
 pub fn restore_journal_displaced(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let listed = trash::os_limited::list().unwrap_or_default();
     for (original, backup) in pairs.iter().rev() {
         if path_present(original) || !path_present(backup) {
             continue;
         }
         if backup.starts_with(trash_files_dir()) || backup.to_string_lossy().contains("/Trash/files/") {
-            let items = trash::os_limited::list().map_err(|e| e.to_string())?;
-            if let Some(item) = items.into_iter().find(|item| trash_payload_path(item).as_ref() == Some(backup)) {
-                trash::os_limited::restore_all([item]).map_err(|e| e.to_string())?;
+            if let Some(item) = listed.iter().find(|item| trash_payload_path(item).as_ref() == Some(backup)) {
+                trash::os_limited::restore_all([item.clone()]).map_err(|e| e.to_string())?;
                 continue;
             }
         }
@@ -715,17 +865,27 @@ pub fn restore_journal_displaced(pairs: &[(PathBuf, PathBuf)]) -> Result<(), Str
 }
 
 fn restore_displaced(items: &[Displaced]) -> Result<(), String> {
+    let listed = if items.iter().any(|item| matches!(item, Displaced::Trash { .. })) {
+        Some(trash::os_limited::list().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     for item in items.iter().rev() {
-        restore_one(item)?;
+        restore_one_from(item, listed.as_deref())?;
     }
     Ok(())
 }
 
 /// Puts back replaced items whose destination is empty again, after a failed transfer.
 fn restore_missing_displaced(items: &[Displaced]) -> Result<(), String> {
+    let listed = if items.iter().any(|item| matches!(item, Displaced::Trash { .. })) {
+        Some(trash::os_limited::list().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     for item in items.iter().rev() {
         if !path_present(item.original()) {
-            restore_one(item)?;
+            restore_one_from(item, listed.as_deref())?;
         }
     }
     Ok(())
@@ -1039,7 +1199,7 @@ fn child_policy(policy: Conflict, src: &Path, dst: &Path) -> Option<Conflict> {
 }
 
 /// Copies `src` to exactly `dst`. Replace overwrites existing files and merges folders.
-fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displaced: &mut Vec<Displaced>, created: &mut Vec<PathBuf>) -> io::Result<()> {
+fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displaced: &mut Vec<Displaced>, created: &mut Vec<PathBuf>, index: &mut TrashIndex) -> io::Result<()> {
     if prog.wait_if_paused() {
         return Err(cancelled_err());
     }
@@ -1054,7 +1214,7 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
     let replace = matches!(child_policy(policy, src, dst), Some(Conflict::Replace));
     if meta.file_type().is_symlink() {
         if replace && dst_existed {
-            displace_existing(dst, displaced)?;
+            displace_existing(dst, displaced, index)?;
         }
         std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         if !dst_existed {
@@ -1071,7 +1231,7 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
             Ok(m) if m.is_dir() => {} // merge into the existing folder
             Ok(_) => {
                 if replace {
-                    displace_existing(dst, displaced)?;
+                    displace_existing(dst, displaced, index)?;
                 } else {
                     remove_all(dst)?;
                 }
@@ -1085,7 +1245,7 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
             if child_policy(policy, &e.path(), &child_dst).is_none() {
                 continue;
             }
-            copy_with(&e.path(), &child_dst, policy, prog, displaced, created)?;
+            copy_with(&e.path(), &child_dst, policy, prog, displaced, created, index)?;
         }
         let _ = fs::set_permissions(dst, meta.permissions());
         if !merging && !dst_existed {
@@ -1094,7 +1254,7 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
         return Ok(());
     }
     if replace && dst_existed {
-        displace_existing(dst, displaced)?;
+        displace_existing(dst, displaced, index)?;
     }
     copy_file_chunked(src, dst, prog)?;
     if !dst_existed {
@@ -1103,21 +1263,21 @@ fn copy_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
     Ok(())
 }
 
-fn move_one(src: &Path, dst: &Path, prog: &OpProgress, displaced: &mut Vec<Displaced>, created: &mut Vec<PathBuf>) -> io::Result<()> {
+fn move_one(src: &Path, dst: &Path, prog: &OpProgress, displaced: &mut Vec<Displaced>, created: &mut Vec<PathBuf>, index: &mut TrashIndex) -> io::Result<()> {
     match fs::rename(src, dst) {
         Ok(()) => {
             prog.add(total_size(&[dst.to_path_buf()]).0);
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            copy_with(src, dst, Conflict::KeepBoth, prog, displaced, created)?;
+            copy_with(src, dst, Conflict::KeepBoth, prog, displaced, created, index)?;
             remove_all(src)
         }
         Err(e) => Err(e),
     }
 }
 
-fn merge_move_dir(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displaced: &mut Vec<Displaced>, moved: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
+fn merge_move_dir(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displaced: &mut Vec<Displaced>, moved: &mut Vec<(PathBuf, PathBuf)>, index: &mut TrashIndex) -> io::Result<()> {
     for e in fs::read_dir(src)? {
         let e = e?;
         let child_src = e.path();
@@ -1125,20 +1285,20 @@ fn merge_move_dir(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, d
         let src_dir = fs::symlink_metadata(&child_src).map(|m| m.is_dir()).unwrap_or(false);
         let dst_dir = fs::symlink_metadata(&child_dst).map(|m| m.is_dir()).unwrap_or(false);
         if path_present(&child_dst) && src_dir && dst_dir {
-            merge_move_dir(&child_src, &child_dst, policy, prog, displaced, moved)?;
+            merge_move_dir(&child_src, &child_dst, policy, prog, displaced, moved, index)?;
             continue;
         }
         if path_present(&child_dst) {
             match child_policy(policy, &child_src, &child_dst) {
                 None => continue,
-                Some(Conflict::Replace) => displace_existing(&child_dst, displaced)?,
+                Some(Conflict::Replace) => displace_existing(&child_dst, displaced, index)?,
                 Some(_) => {
                     return Err(io::Error::new(io::ErrorKind::AlreadyExists, "destination exists"));
                 }
             }
         }
         let mut created = Vec::new();
-        move_one(&child_src, &child_dst, prog, displaced, &mut created)?;
+        move_one(&child_src, &child_dst, prog, displaced, &mut created, index)?;
         moved.push((child_src, child_dst));
     }
     if fs::read_dir(src)?.next().is_none() {
@@ -1147,7 +1307,7 @@ fn merge_move_dir(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, d
     Ok(())
 }
 
-fn move_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displaced: &mut Vec<Displaced>, moved: &mut Vec<(PathBuf, PathBuf)>) -> io::Result<()> {
+fn move_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displaced: &mut Vec<Displaced>, moved: &mut Vec<(PathBuf, PathBuf)>, index: &mut TrashIndex) -> io::Result<()> {
     let mut dst_exists = path_present(dst);
     let src_is_dir = fs::symlink_metadata(src).map(|m| m.is_dir()).unwrap_or(false);
     let dst_is_dir = fs::symlink_metadata(dst).map(|m| m.is_dir()).unwrap_or(false);
@@ -1155,20 +1315,20 @@ fn move_with(src: &Path, dst: &Path, policy: Conflict, prog: &OpProgress, displa
         if folder_contains(src, dst) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "can't move a folder into itself"));
         }
-        return merge_move_dir(src, dst, policy, prog, displaced, moved);
+        return merge_move_dir(src, dst, policy, prog, displaced, moved, index);
     }
     let replace = matches!(child_policy(policy, src, dst), Some(Conflict::Replace));
     // Move the old file aside before rename, which would otherwise overwrite it with no undo.
     if replace && dst_exists {
-        displace_existing(dst, displaced)?;
+        displace_existing(dst, displaced, index)?;
         dst_exists = false;
     }
     let mut created = Vec::new();
     if dst_exists {
-        copy_with(src, dst, policy, prog, displaced, &mut created)?;
+        copy_with(src, dst, policy, prog, displaced, &mut created, index)?;
         remove_all(src)?;
     } else {
-        move_one(src, dst, prog, displaced, &mut created)?;
+        move_one(src, dst, prog, displaced, &mut created, index)?;
     }
     moved.push((src.to_path_buf(), dst.to_path_buf()));
     Ok(())
@@ -1183,6 +1343,7 @@ pub fn transfer_with(items: &[PathBuf], dest_dir: &Path, cut: bool, policy: Conf
     let mut moved = Vec::new();
     let mut created = Vec::new();
     let mut displaced = Vec::new();
+    let mut index = TrashIndex::snapshot();
     for src in items {
         if prog.wait_if_paused() {
             if let Err(e) = restore_missing_displaced(&displaced) {
@@ -1228,9 +1389,9 @@ pub fn transfer_with(items: &[PathBuf], dest_dir: &Path, cut: bool, policy: Conf
         let created_before = created.len();
         let displaced_before = displaced.len();
         let res = if cut {
-            move_with(src, &dst, item_policy, prog, &mut displaced, &mut moved)
+            move_with(src, &dst, item_policy, prog, &mut displaced, &mut moved, &mut index)
         } else {
-            copy_with(src, &dst, item_policy, prog, &mut displaced, &mut created)
+            copy_with(src, &dst, item_policy, prog, &mut displaced, &mut created, &mut index)
         };
         match res {
             Ok(()) => {
@@ -1260,14 +1421,19 @@ pub fn transfer_with(items: &[PathBuf], dest_dir: &Path, cut: bool, policy: Conf
     Transfer { pairs, moved, created, displaced, error: None, cancelled: false }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Undo {
     Rename { from: PathBuf, to: PathBuf },
     Moved(Vec<(PathBuf, PathBuf)>),
     MovedOver { pairs: Vec<(PathBuf, PathBuf)>, displaced: Vec<Displaced> },
     Copied(Vec<PathBuf>),
+    /// Copy after Undo: `trashed` is the exact Trash entry for each copied path.
+    CopiedBack { paths: Vec<PathBuf>, trashed: Vec<Displaced> },
     CopiedOver { created: Vec<PathBuf>, displaced: Vec<Displaced> },
+    /// Replace-copy after Undo: `trashed` holds the replacements Undo moved to Trash.
+    CopiedOverBack { created: Vec<PathBuf>, displaced: Vec<Displaced>, trashed: Vec<Displaced> },
     Created(PathBuf),
+    CreatedBack { path: PathBuf, trashed: Displaced },
     Trashed(Vec<PathBuf>),
     Renames(Vec<(PathBuf, PathBuf)>),
 }
@@ -1298,23 +1464,34 @@ fn undo_move(pairs: &[(PathBuf, PathBuf)], displaced: &[Displaced]) -> Result<()
     restore_displaced(displaced)
 }
 
-fn undo_copy(paths: &[PathBuf], displaced: &[Displaced]) -> Result<(), String> {
+fn undo_copy(paths: &[PathBuf], displaced: &[Displaced]) -> Result<Vec<Displaced>, String> {
     // The replacement is still sitting on the old path. Move it away before the
     // displaced original is restored, otherwise restore would refuse or collide.
+    let mut trashed = Vec::new();
+    let mut index = TrashIndex::snapshot();
     for item in displaced {
-        clear_replacement(item.original())?;
+        if let Some(entry) = clear_replacement(item.original(), &mut index)? {
+            trashed.push(entry);
+        }
     }
     // Trash deepest paths first so a created folder is not removed before its children
     // have already been listed. Missing paths were already undone.
     let mut paths = paths.to_vec();
     paths.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for p in &paths {
-        if path_present(p) {
-            trash::delete(p).map_err(|e| e.to_string())?;
+        if let Some(entry) = trash_recording(p, &mut index)? {
+            trashed.push(entry);
         }
     }
     restore_displaced(displaced)?;
-    Ok(())
+    Ok(trashed)
+}
+
+fn restore_recorded(trashed: &[Displaced]) -> Result<(), String> {
+    if trashed.is_empty() {
+        return Err("Couldn't find the item in the Trash".into());
+    }
+    restore_displaced(trashed)
 }
 
 fn redo_rename(from: &Path, to: &Path) -> Result<(), String> {
@@ -1350,12 +1527,13 @@ pub fn perform_redo(u: Undo) -> Result<(Undo, String), String> {
         Undo::MovedOver { pairs, .. } => {
             let mut displaced = Vec::new();
             let mut moved = Vec::new();
+            let mut index = TrashIndex::snapshot();
             let prog = OpProgress::default();
             for (src, dst) in &pairs {
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
-                move_with(src, dst, Conflict::Replace, &prog, &mut displaced, &mut moved).map_err(|e| e.to_string())?;
+                move_with(src, dst, Conflict::Replace, &prog, &mut displaced, &mut moved, &mut index).map_err(|e| e.to_string())?;
             }
             Ok((Undo::MovedOver { pairs: moved, displaced }, "Redid move".into()))
         }
@@ -1363,29 +1541,23 @@ pub fn perform_redo(u: Undo) -> Result<(Undo, String), String> {
             restore_from_trash(&paths)?;
             Ok((Undo::Copied(paths), "Redid copy".into()))
         }
+        Undo::CopiedBack { paths, trashed } => {
+            restore_recorded(&trashed)?;
+            Ok((Undo::Copied(paths), "Redid copy".into()))
+        }
         Undo::CopiedOver { created, displaced: previous } => {
-            let mut paths = created.clone();
-            for item in &previous {
-                let original = item.original().to_path_buf();
-                if !paths.iter().any(|p| p == &original) {
-                    paths.push(original);
-                }
-            }
-            if paths.is_empty() {
-                return Err("Couldn't find the item in the Trash".into());
-            }
-            let mut displaced = Vec::new();
-            for p in &paths {
-                if path_present(p) {
-                    displace_existing(p, &mut displaced).map_err(|e| e.to_string())?;
-                }
-            }
-            restore_from_trash(&paths)?;
-            Ok((Undo::CopiedOver { created: paths, displaced }, "Redid copy".into()))
+            redo_copied_over(created, previous, None)
+        }
+        Undo::CopiedOverBack { created, displaced: previous, trashed } => {
+            redo_copied_over(created, previous, Some(&trashed))
         }
         Undo::Created(p) => {
             restore_from_trash(std::slice::from_ref(&p))?;
             Ok((Undo::Created(p), "Redid create".into()))
+        }
+        Undo::CreatedBack { path, trashed } => {
+            restore_one(&trashed)?;
+            Ok((Undo::Created(path), "Redid create".into()))
         }
         Undo::Trashed(paths) => {
             for p in &paths {
@@ -1396,6 +1568,32 @@ pub fn perform_redo(u: Undo) -> Result<(Undo, String), String> {
             Ok((Undo::Trashed(paths), "Moved to Trash".into()))
         }
     }
+}
+
+fn redo_copied_over(created: Vec<PathBuf>, previous: Vec<Displaced>, trashed: Option<&[Displaced]>) -> Result<(Undo, String), String> {
+    let mut paths = created.clone();
+    for item in &previous {
+        let original = item.original().to_path_buf();
+        if !paths.iter().any(|p| p == &original) {
+            paths.push(original);
+        }
+    }
+    if paths.is_empty() {
+        return Err("Couldn't find the item in the Trash".into());
+    }
+    let mut displaced = Vec::new();
+    let mut index = TrashIndex::snapshot();
+    for p in &paths {
+        if path_present(p) {
+            displace_existing(p, &mut displaced, &mut index).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(trashed) = trashed {
+        restore_recorded(trashed)?;
+    } else {
+        restore_from_trash(&paths)?;
+    }
+    Ok((Undo::CopiedOver { created: paths, displaced }, "Redid copy".into()))
 }
 
 /// Case-insensitive name match. `*` and `?` are wildcards; otherwise the pattern is a substring.
@@ -1455,41 +1653,57 @@ pub fn copy_space_shortfall(items: &[PathBuf], dest: &Path, cut: bool) -> Option
     (need > free).then_some((need, free))
 }
 
-pub fn perform_undo(u: Undo) -> Result<String, String> {
+pub fn perform_undo(u: Undo) -> Result<(Undo, String), String> {
     match u {
         Undo::Rename { from, to } => {
             undo_rename(&from, &to)?;
-            Ok("Undid rename".into())
+            Ok((Undo::Rename { from, to }, "Undid rename".into()))
         }
         Undo::Renames(pairs) => {
             for (from, to) in pairs.iter().rev() {
                 undo_rename(from, to)?;
             }
-            Ok("Undid rename".into())
+            Ok((Undo::Renames(pairs), "Undid rename".into()))
         }
         Undo::Moved(pairs) => {
             undo_move(&pairs, &[])?;
-            Ok("Undid move".into())
+            Ok((Undo::Moved(pairs), "Undid move".into()))
         }
         Undo::MovedOver { pairs, displaced } => {
             undo_move(&pairs, &displaced)?;
-            Ok("Undid move".into())
+            Ok((Undo::MovedOver { pairs, displaced }, "Undid move".into()))
         }
         Undo::Copied(paths) => {
-            undo_copy(&paths, &[])?;
-            Ok("Undid copy".into())
+            let trashed = undo_copy(&paths, &[])?;
+            Ok((Undo::CopiedBack { paths, trashed }, "Undid copy".into()))
+        }
+        Undo::CopiedBack { paths, trashed } => {
+            let trashed_now = undo_copy(&paths, &[])?;
+            let trashed = if trashed_now.is_empty() { trashed } else { trashed_now };
+            Ok((Undo::CopiedBack { paths, trashed }, "Undid copy".into()))
         }
         Undo::CopiedOver { created, displaced } => {
-            undo_copy(&created, &displaced)?;
-            Ok("Undid copy".into())
+            let trashed = undo_copy(&created, &displaced)?;
+            Ok((Undo::CopiedOverBack { created, displaced, trashed }, "Undid copy".into()))
+        }
+        Undo::CopiedOverBack { created, displaced, trashed } => {
+            let trashed_now = undo_copy(&created, &displaced)?;
+            let trashed = if trashed_now.is_empty() { trashed } else { trashed_now };
+            Ok((Undo::CopiedOverBack { created, displaced, trashed }, "Undid copy".into()))
         }
         Undo::Created(p) => {
-            trash::delete(&p).map_err(|e| e.to_string())?;
-            Ok("Undid create".into())
+            let mut index = TrashIndex::snapshot();
+            let trashed = trash_recording(&p, &mut index)?.ok_or_else(|| format!("Couldn't find \"{}\"", p.display()))?;
+            Ok((Undo::CreatedBack { path: p, trashed }, "Undid create".into()))
+        }
+        Undo::CreatedBack { path, trashed } => {
+            let mut index = TrashIndex::snapshot();
+            let trashed = trash_recording(&path, &mut index)?.unwrap_or(trashed);
+            Ok((Undo::CreatedBack { path, trashed }, "Undid create".into()))
         }
         Undo::Trashed(paths) => {
             restore_from_trash(&paths)?;
-            Ok("Restored from Trash".into())
+            Ok((Undo::Trashed(paths), "Restored from Trash".into()))
         }
     }
 }
@@ -1507,6 +1721,14 @@ pub fn restore_from_trash(originals: &[PathBuf]) -> Result<(), String> {
         return Err("Couldn't find the item in the Trash".into());
     }
     trash::os_limited::restore_all(chosen).map_err(|e| e.to_string())
+}
+
+fn trash_payload_path_from_id(id: &OsString) -> Option<PathBuf> {
+    let id = PathBuf::from(id);
+    let info_name = id.file_name()?.to_string_lossy();
+    let file_name = info_name.strip_suffix(".trashinfo").unwrap_or(info_name.as_ref());
+    let trash_root = id.parent()?.parent()?;
+    Some(trash_root.join("files").join(file_name))
 }
 
 fn trash_payload_path(item: &trash::TrashItem) -> Option<PathBuf> {
@@ -2826,6 +3048,12 @@ NAME="nvme0n1p3" PATH="/dev/nvme0n1p3" LABEL="Windows" FSTYPE="ntfs" SIZE="20000
         let e = elide_middle("日本語のファイル名がとても長い場合のテスト用ファイル名です.txt", 20);
         assert!(text_units(&e) <= 20 && e.ends_with(".txt"), "{e}");
         assert_eq!(elide_middle("short.txt", 24), "short.txt");
+        let alpha = elide_path("/tmp/uh/demo/alpha", 14);
+        let beta = elide_path("/tmp/uh/demo/beta", 14);
+        assert_ne!(alpha, beta, "{alpha} vs {beta}");
+        assert!(alpha.ends_with("alpha") && beta.ends_with("beta"), "{alpha} {beta}");
+        assert!(alpha.contains('…') && beta.contains('…'), "{alpha} {beta}");
+        assert_eq!(elide_path("/tmp/uh/demo/alpha", 40), "/tmp/uh/demo/alpha");
         let (a, b) = split_two_lines("juju 💰 - game of the year.mp4", 13);
         assert!(text_units(&a) <= 13 && text_units(&b) <= 13, "{a:?} / {b:?}");
         assert!(b.ends_with(".mp4"), "extension must survive: {b:?}");
@@ -3368,9 +3596,10 @@ Bit depth                                : 32 bits
         assert!(t.error.is_none(), "{:?}", t.error);
         assert_eq!(fs::read_to_string(dst.join("note.txt")).unwrap(), "new");
         let undo = Undo::CopiedOver { created: t.created.clone(), displaced: t.displaced.clone() };
-        perform_undo(undo).unwrap();
+        let (undone, _) = perform_undo(undo).unwrap();
         assert_eq!(fs::read_to_string(dst.join("note.txt")).unwrap(), "old");
-        perform_redo(Undo::CopiedOver { created: t.created, displaced: t.displaced }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        perform_redo(undone).unwrap();
         assert_eq!(fs::read_to_string(dst.join("note.txt")).unwrap(), "new");
         let _ = fs::remove_dir_all(&d);
     }
@@ -3560,6 +3789,70 @@ Bit depth                                : 32 bits
         // The play triangle sits in the middle; a garbled gear filled the corners.
         let corner = img.get_pixel(2, 2)[3];
         assert!(corner < 20, "corner should stay empty, alpha {corner}");
+    }
+
+    /// 5,000 existing Trash receipts and 100 files. Prints the time spent in
+    /// displace, clear, and record so a full Trash listing per file stays visible.
+    #[test]
+    fn trash_batch_with_five_thousand_existing_items() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmpdir("trash-bench");
+        unsafe { std::env::set_var("XDG_DATA_HOME", d.join("data")) };
+        let info = d.join("data/Trash/info");
+        let files = d.join("data/Trash/files");
+        fs::create_dir_all(&info).unwrap();
+        fs::create_dir_all(&files).unwrap();
+        for i in 0..5_000 {
+            let name = format!("old-{i:04}.txt");
+            fs::write(files.join(&name), b"old").unwrap();
+            fs::write(
+                info.join(format!("{name}.trashinfo")),
+                format!("[Trash Info]\nPath=/tmp/seed/{name}\nDeletionDate=2020-01-01T00:00:00\n"),
+            )
+            .unwrap();
+        }
+        // Two older receipts for one path, so Redo must keep the exact entry.
+        let shared = d.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(shared.join("note.txt"), "first").unwrap();
+        trash::delete(shared.join("note.txt")).unwrap();
+        fs::write(shared.join("note.txt"), "second").unwrap();
+        trash::delete(shared.join("note.txt")).unwrap();
+
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        for i in 0..100 {
+            fs::write(src.join(format!("f{i}.txt")), "new").unwrap();
+            fs::write(dst.join(format!("f{i}.txt")), "old").unwrap();
+        }
+        let sources: Vec<_> = (0..100).map(|i| src.join(format!("f{i}.txt"))).collect();
+        let started = Instant::now();
+        let replaced = transfer_with(&sources, &dst, false, Conflict::Replace, &OpProgress::default());
+        let displace_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(replaced.error.is_none(), "{:?}", replaced.error);
+        assert_eq!(fs::read_to_string(dst.join("f0.txt")).unwrap(), "new");
+
+        let started = Instant::now();
+        let (undone, _) = perform_undo(Undo::CopiedOver { created: replaced.created.clone(), displaced: replaced.displaced.clone() }).unwrap();
+        let clear_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(fs::read_to_string(dst.join("f0.txt")).unwrap(), "old");
+
+        let fresh = d.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        let copied = transfer_with(&sources, &fresh, false, Conflict::KeepBoth, &OpProgress::default());
+        assert!(copied.error.is_none(), "{:?}", copied.error);
+        let started = Instant::now();
+        perform_undo(Undo::Copied(copied.created.clone())).unwrap();
+        let record_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(!fresh.join("f0.txt").exists());
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        perform_redo(undone).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("f99.txt")).unwrap(), "new");
+        eprintln!("trash bench existing=5000 files=100 displace_ms={displace_ms:.1} clear_ms={clear_ms:.1} record_ms={record_ms:.1}");
+        let _ = fs::remove_dir_all(&d);
     }
 }
 
@@ -3759,6 +4052,29 @@ pub fn split_two_lines(name: &str, per_line: usize) -> (String, String) {
     }
     let split = last_break.unwrap_or(cut);
     (name[..split].trim_end().to_string(), elide_middle(name[split..].trim_start(), per_line))
+}
+
+/// Shortens a path from the middle so the last folder stays visible.
+pub fn elide_path(path: &str, max_units: usize) -> String {
+    if text_units(path) <= max_units {
+        return path.to_string();
+    }
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let last_units = text_units(last);
+    if last_units + 2 >= max_units {
+        return elide_middle(path, max_units);
+    }
+    let head_budget = max_units.saturating_sub(last_units + 1).max(1);
+    let mut head = String::new();
+    let mut used = 0;
+    for c in path.chars() {
+        if used + char_units(c) > head_budget {
+            break;
+        }
+        used += char_units(c);
+        head.push(c);
+    }
+    format!("{head}…{last}")
 }
 
 /// Shortens `name` to roughly `max_units`, cutting in the middle so the extension stays visible.

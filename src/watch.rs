@@ -20,17 +20,28 @@ pub struct FsWatch {
     /// Path -> (recursive, device, inode). Search uses a recursive watch so nested edits refresh results.
     watched: HashMap<PathBuf, (bool, u64, u64)>,
     dirty: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Folders inotify reported as removed. Recreating them can reuse the same inode.
+    stale: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl FsWatch {
     pub fn new() -> Option<Self> {
         let dirty: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+        let stale: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
         let sink = dirty.clone();
+        let gone = stale.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
             // Merely reading or opening a file is not a change.
             if matches!(ev.kind, EventKind::Access(_)) {
                 return;
+            }
+            if matches!(ev.kind, EventKind::Remove(_)) {
+                if let Ok(mut s) = gone.lock() {
+                    for p in &ev.paths {
+                        s.insert(p.clone());
+                    }
+                }
             }
             if let Ok(mut d) = sink.lock() {
                 for p in ev.paths {
@@ -42,7 +53,7 @@ impl FsWatch {
             }
         })
         .ok()?;
-        Some(Self { watcher, watched: HashMap::new(), dirty })
+        Some(Self { watcher, watched: HashMap::new(), dirty, stale })
     }
 
     /// Makes the watched set exactly `want` (non-recursive).
@@ -52,6 +63,7 @@ impl FsWatch {
 
     /// Watches each path, optionally including subfolders.
     pub fn set_watches(&mut self, want: HashMap<PathBuf, bool>) {
+        let removed = self.stale.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
         let stale: Vec<PathBuf> = self.watched.keys().filter(|p| !want.contains_key(*p)).cloned().collect();
         for p in stale {
             let _ = self.watcher.unwatch(&p);
@@ -65,8 +77,9 @@ impl FsWatch {
                 }
                 continue;
             };
+            let dropped = removed.contains(&p);
             match self.watched.get(&p).copied() {
-                Some((was, was_dev, was_ino)) if was == recursive && was_dev == dev && was_ino == ino => {}
+                Some((was, was_dev, was_ino)) if !dropped && was == recursive && was_dev == dev && was_ino == ino => {}
                 Some(_) => {
                     let _ = self.watcher.unwatch(&p);
                     if self.watcher.watch(&p, mode).is_ok() {
@@ -152,7 +165,18 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         let mut w = FsWatch::new().expect("inotify available");
         w.set_paths([d.clone()].into_iter().collect());
+        std::thread::sleep(Duration::from_millis(100));
+        w.take_dirty();
         fs::remove_dir_all(&d).unwrap();
+        let mut seen = HashSet::new();
+        for _ in 0..40 {
+            seen.extend(w.take_dirty());
+            if seen.contains(&d) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(seen.contains(&d), "removing a watched folder must be reported: {seen:?}");
         fs::create_dir_all(&d).unwrap();
         w.set_paths([d.clone()].into_iter().collect());
         std::thread::sleep(Duration::from_millis(100));

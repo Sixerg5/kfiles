@@ -2430,8 +2430,8 @@ impl FilesApp {
             },
             |this, (u, res), cx| {
                 match res {
-                    Ok(msg) => {
-                        this.redo.push(u);
+                    Ok((updated, msg)) => {
+                        this.redo.push(updated);
                         this.say(msg);
                     }
                     Err(e) => {
@@ -3701,7 +3701,7 @@ impl FilesApp {
     pub fn begin_col_drag(&mut self, which: u8, x: f32) {
         let w = match which {
             1 => self.cfg.col_date,
-            2 => self.cfg.col_kind,
+            2 => crate::model::kind_column_width(self.cfg.col_kind, self.pane().in_trash()),
             _ => self.cfg.col_size,
         };
         self.col_drag = Some((which, x, w));

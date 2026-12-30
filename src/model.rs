@@ -129,6 +129,11 @@ impl Density {
 /// Overlay scrollbar reserve so the last column is not clipped.
 pub const LISTING_SCROLLBAR: f32 = 12.0;
 
+/// Trash Original Location needs more room than Type, including the header.
+pub fn kind_column_width(col_kind: u32, in_trash: bool) -> u32 {
+    if in_trash { col_kind.max(220) } else { col_kind }
+}
+
 /// Icon-grid cell size. `sizes` adds a line under the name for the file size.
 pub fn grid_dims_for(icon: u32, density: Density, sizes: bool) -> (f32, f32) {
     let i = icon as f32;
@@ -520,6 +525,11 @@ impl Pane {
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         self.entries.iter().filter(|e| self.selected.contains(&e.path)).map(|e| e.path.clone()).collect()
+    }
+
+    /// True when at least one selected path is still visible after filtering.
+    pub fn has_visible_selection(&self) -> bool {
+        self.entries.iter().any(|e| self.selected.contains(&e.path))
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
@@ -1801,6 +1811,9 @@ mod tests {
         assert!(cfg.folder_previews && cfg.show_places && cfg.show_devices && cfg.show_trash);
         assert!(!cfg.folder_counts && !cfg.dblclick_up && !cfg.confirm_close_tabs);
         assert!(cfg.remember_window);
+        assert_eq!(kind_column_width(110, false), 110);
+        assert_eq!(kind_column_width(110, true), 220);
+        assert_eq!(kind_column_width(240, true), 240);
         assert!(!cfg.search_everywhere_default);
         assert!(cfg.show_command_bar && cfg.address_breadcrumbs && cfg.status_counts && cfg.status_selection && cfg.status_free);
         assert!(!cfg.hide_single_tab && !cfg.grid_sizes);
@@ -1909,10 +1922,12 @@ mod tests {
         assert_eq!(pane.entries.len(), 1);
         assert!(pane.selected.contains(&std::path::PathBuf::from("/tmp/beta.txt")));
         assert!(pane.selected_paths().is_empty());
+        assert!(!pane.has_visible_selection());
 
         pane.filter.clear();
         pane.rebuild(&test_opts());
         assert_eq!(pane.selected_paths(), vec![std::path::PathBuf::from("/tmp/beta.txt")]);
+        assert!(pane.has_visible_selection());
         assert_eq!(pane.cursor.as_deref(), Some(std::path::Path::new("/tmp/beta.txt")));
 
         pane.all.reverse();
