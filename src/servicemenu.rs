@@ -110,7 +110,7 @@ pub fn actions_for(paths: &[PathBuf]) -> Vec<ServiceAction> {
             let mime = if is_dir {
                 "inode/directory".into()
             } else {
-                mime_guess::from_path(path).first_or_octet_stream().essence_str().to_string()
+                crate::fsops::mime_for(path)
             };
             (mime, is_dir)
         })

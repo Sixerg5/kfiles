@@ -662,10 +662,15 @@ pub fn is_appimage(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
 }
 
-pub(crate) fn file_uri(path: &Path) -> String {
+pub fn file_uri(path: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    };
     let mut uri = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
+    for &b in abs.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
             uri.push(b as char);
         } else {

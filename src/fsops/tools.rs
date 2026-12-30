@@ -1687,22 +1687,6 @@ pub(crate) fn hash_cmd(bin: &str, path: &Path) -> Option<String> {
     String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(|s| s.to_string())
 }
 
-pub fn path_to_file_uri(path: &Path) -> String {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
-    };
-    let mut out = String::from("file://");
-    for &b in abs.to_string_lossy().as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.trim().strip_prefix("file://")?;
     let path = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -1717,7 +1701,7 @@ pub fn set_file_clipboard(paths: &[PathBuf], cut: bool) {
     if paths.is_empty() {
         return;
     }
-    let uris: Vec<String> = paths.iter().map(|p| path_to_file_uri(p)).collect();
+    let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
     let uri_list = format!("{}\r\n", uris.join("\r\n"));
     let gnome = format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n"));
     let plain = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");

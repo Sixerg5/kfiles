@@ -1514,9 +1514,9 @@ impl FilesApp {
     pub fn copy_uri(&mut self, cx: &mut Context<Self>) {
         let paths = self.pane().selected_paths();
         let text = if paths.is_empty() {
-            fsops::path_to_file_uri(&self.pane().path)
+            fsops::file_uri(&self.pane().path)
         } else {
-            paths.iter().map(|p| fsops::path_to_file_uri(p)).collect::<Vec<_>>().join("\n")
+            paths.iter().map(|p| fsops::file_uri(p)).collect::<Vec<_>>().join("\n")
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.say("Copied file URI");

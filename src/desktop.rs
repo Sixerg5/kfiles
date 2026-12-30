@@ -74,7 +74,7 @@ impl FileManager1 {
 /// Ask a running Files window to open these paths. Returns true when that window accepted them.
 pub fn handoff_to_running(paths: &[PathBuf]) -> bool {
     let Ok(conn) = Connection::session() else { return false };
-    let uris: Vec<String> = paths.iter().map(|p| fsops::path_to_file_uri(p)).collect();
+    let uris: Vec<String> = paths.iter().map(|p| fsops::file_uri(p)).collect();
     conn.call_method(Some(APP_BUS), APP_PATH, Some(APP_BUS), "OpenPaths", &(uris,)).is_ok()
 }
 
@@ -502,7 +502,7 @@ pub fn record_shared_recent(path: &Path) {
     }
     let data = data_home();
     let _ = fs::create_dir_all(&data);
-    let href = fsops::path_to_file_uri(path);
+    let href = fsops::file_uri(path);
     let mime = mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream");
     let stamp = rfc3339_now();
     let xbel = data.join("recently-used.xbel");

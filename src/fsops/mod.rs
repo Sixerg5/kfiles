@@ -2278,7 +2278,7 @@ pub fn mount_iso(path: &Path) -> Result<PathBuf, String> {
         }
     }
     if has_tool("gio") {
-        let uri = path_to_file_uri(path);
+        let uri = file_uri(path);
         run(Command::new("gio").args(["mount", &uri]))?;
         return Ok(path.to_path_buf());
     }
@@ -2938,9 +2938,14 @@ mod tests {
         let d = tmpdir("uri");
         let f = d.join("a b.txt");
         fs::write(&f, "x").unwrap();
-        let uri = path_to_file_uri(&f);
+        let uri = file_uri(&f);
         assert!(uri.contains("%20"));
         assert_eq!(file_uri_to_path(&uri).as_deref(), Some(f.as_path()));
+        use std::os::unix::ffi::OsStringExt;
+        let odd = d.join(std::ffi::OsString::from_vec(b"odd-\xFF.txt".to_vec()));
+        let odd_uri = file_uri(&odd);
+        assert!(odd_uri.contains("%FF"), "{odd_uri}");
+        assert!(!odd_uri.contains('\u{FFFD}'), "{odd_uri}");
         let got = startup_paths([
             std::ffi::OsString::from("--flag"),
             f.clone().into_os_string(),
