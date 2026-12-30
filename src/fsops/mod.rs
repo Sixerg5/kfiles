@@ -2502,7 +2502,7 @@ Bit depth                                : 32 bits
     #[test]
     fn toolbar_icons_resolve_for_rename_split_and_settings() {
         init_icon_theme();
-        for name in ["edit-rename", "view-split-left-right", "configure", "edit-cut"] {
+        for name in ["edit-rename", "view-split-left-right", "configure", "edit-cut", "quickopen", "edit-duplicate"] {
             let found = lookup_icon(&[format!("{name}-symbolic"), name.to_string()]);
             assert!(found.is_some(), "missing toolbar icon {name}");
         }

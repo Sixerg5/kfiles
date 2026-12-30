@@ -1269,7 +1269,7 @@ impl FilesApp {
             .child(div().flex_1())
             .child(
                 tool_cluster(t, a)
-                    .child(icon_cmd(t, a, "c-pal", "system-run", "Command palette", true, false).on_click(cx.listener(|this, _, _, cx| this.open_palette(cx))))
+                    .child(icon_cmd(t, a, "c-pal", "quickopen", "Command palette", true, false).on_click(cx.listener(|this, _, _, cx| this.open_palette(cx))))
                     .child(icon_cmd(t, a, "c-term", "utilities-terminal", "Terminal", true, false).on_click(cx.listener(|this, _, _, cx| this.open_terminal(cx))))
                     .child(icon_cmd(t, a, "c-dual", "view-split-left-right", "Split view", true, dual).on_click(cx.listener(|this, _, _, cx| this.toggle_dual(cx))))
                     .child(icon_cmd(t, a, "c-conf", "configure", "Settings", true, matches!(self.dialog.as_ref(), Some(Dialog::Settings))).on_click(cx.listener(|this, _, _, cx| {
@@ -1285,6 +1285,10 @@ impl FilesApp {
     }
 
     // ----- sidebar ------------------------------------------------------------------------------
+
+    fn sidebar_visible(&self) -> bool {
+        true
+    }
 
     pub fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
@@ -2368,7 +2372,7 @@ impl FilesApp {
                 text.push_str(&format!("   |   git {} · {} changed", g.branch, g.dirty));
             }
         }
-        let free = if self.cfg.status_free {
+        let free = if self.cfg.status_free && !self.sidebar_visible() {
             let space_path = if fsops::is_home_page(&pane.path) { PathBuf::from("/") } else { pane.path.clone() };
             fsops::free_space(&space_path)
                 .map(|(f, _)| format!("{} free", fsops::format_size(f)))

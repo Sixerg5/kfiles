@@ -63,6 +63,8 @@ fn icon_fallbacks(name: &str) -> &'static [&'static str] {
         "edit" => &["configure", "document-edit", "application-menu"],
         "configure" => &["preferences-system", "settings-configure"],
         "document-properties" => &["document-properties-symbolic", "configure"],
+        "quickopen" => &["system-search", "edit-find"],
+        "edit-duplicate" => &["duplicate", "edit-copy"],
         _ => &[],
     }
 }
@@ -203,12 +205,13 @@ impl FilesApp {
         v.push(MenuItem::sep());
         v.push(MenuItem::new("Cut", MenuAction::Cut).icon("edit-cut").shortcut("Ctrl+X"));
         v.push(MenuItem::new("Copy", MenuAction::Copy).icon("edit-copy").shortcut("Ctrl+C"));
-        v.push(MenuItem::new("Paste", MenuAction::Paste).icon("edit-paste").shortcut("Ctrl+V"));
         if single_dir {
             v.push(MenuItem::new("Paste into Folder", MenuAction::PasteInto(sel[0].path.clone())).icon("edit-paste"));
+        } else {
+            v.push(MenuItem::new("Paste", MenuAction::Paste).icon("edit-paste").shortcut("Ctrl+V"));
         }
         if self.cfg.menu_duplicate {
-            v.push(MenuItem::new("Duplicate", MenuAction::Duplicate).icon("edit-copy"));
+            v.push(MenuItem::new("Duplicate", MenuAction::Duplicate).icon("edit-duplicate"));
         }
         if self.tab().panes.len() > 1 {
             v.push(MenuItem::new("Copy to Other Pane", MenuAction::CopyToOther).shortcut("Alt+C"));
